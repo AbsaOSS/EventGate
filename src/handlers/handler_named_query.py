@@ -24,6 +24,7 @@ from typing import Any
 from src.readers.query_catalog import QueryFamily
 from src.readers.reader_postgres import ReaderPostgres
 from src.utils.constants import POSTGRES_DEFAULT_LIMIT, SUPPORTED_STATS_TOPICS
+from src.utils.observability import append_request_context
 from src.utils.utils import (
     build_aggregations_response,
     build_breakdowns_response,
@@ -56,7 +57,7 @@ class JobsDetailQueryParams:
 
 
 @dataclass(frozen=True)
-class AggregationQueryParams:
+class NonPaginatedQueryParams:
     """Validated window/filter parameters for aggregation and breakdown queries.
 
     Attributes:
@@ -93,6 +94,7 @@ class HandlerNamedQuery:
         path_params = event.get("pathParameters") or {}
         topic_name = path_params.get("topic_name", "").lower()
         query_name = path_params.get("query_name", "").lower()
+        append_request_context(topic=topic_name)
 
         if error_response := self._validate_event_path_params(topic_name, query_name):
             return error_response
@@ -110,16 +112,15 @@ class HandlerNamedQuery:
             return build_error_response(400, "validation", f"Query '{query_name}' is not supported.")
 
         if family in ("aggregation", "breakdown"):
-            return self._handle_non_paginated_query(event.get("body"), query_name, topic_name, family)
+            return self._handle_non_paginated_query(event.get("body"), query_name, family)
 
-        return self._handle_jobs_detail_query(event.get("body"), query_name, topic_name)
+        return self._handle_jobs_detail_query(event.get("body"), query_name)
 
-    def _handle_jobs_detail_query(self, body: str | None, query_name: str, topic_name: str) -> dict[str, Any]:
+    def _handle_jobs_detail_query(self, body: str | None, query_name: str) -> dict[str, Any]:
         """Handle a discovered jobs-detail named query.
         Args:
             body: The raw request body (JSON string) from the API Gateway event.
             query_name: The lower-cased, already-validated `query_name` path parameter.
-            topic_name: The lower-cased, already-validated `topic_name` path parameter.
         Returns:
             API Gateway response dict.
         """
@@ -138,25 +139,22 @@ class HandlerNamedQuery:
                 tenant_id=body_params.tenant_id,
             )
         except RuntimeError:
-            logger.exception("Named query %s failed for topic %s.", query_name, topic_name)
+            logger.exception("Named query failed.", extra={"query_name": query_name, "query_family": "jobs_detail"})
             return build_error_response(500, "database", "Named query failed.")
 
         return build_success_response(rows, pagination)
 
-    def _handle_non_paginated_query(
-        self, body: str | None, query_name: str, topic_name: str, family: QueryFamily
-    ) -> dict[str, Any]:
+    def _handle_non_paginated_query(self, body: str | None, query_name: str, family: QueryFamily) -> dict[str, Any]:
         """Handle a discovered window-wide aggregation or breakdown named query.
         Args:
             body: The raw request body (JSON string) from the API Gateway event.
             query_name: The lower-cased, already-validated `query_name` path parameter.
-            topic_name: The lower-cased, already-validated `topic_name` path parameter.
             family: The discovered non-paginated query family.
         Returns:
             API Gateway response dict.
         """
-        body_params = self._validate_aggregation_event_body(body)
-        if not isinstance(body_params, AggregationQueryParams):
+        body_params = self._validate_non_paginated_event_body(body, family)
+        if not isinstance(body_params, NonPaginatedQueryParams):
             return body_params
 
         read, build_response = (
@@ -173,8 +171,8 @@ class HandlerNamedQuery:
                 tenant_id=body_params.tenant_id,
             )
         except RuntimeError:
-            logger.exception("Aggregation query %s failed for topic %s.", query_name, topic_name)
-            return build_error_response(500, "database", "Aggregation query failed.")
+            logger.exception("Non-paginated query failed.", extra={"query_name": query_name, "query_family": family})
+            return build_error_response(500, "database", f"{family.capitalize()} query failed.")
 
         return build_response(asdict(result))
 
@@ -249,12 +247,15 @@ class HandlerNamedQuery:
         )
 
     @staticmethod
-    def _validate_aggregation_event_body(body: str | None) -> AggregationQueryParams | dict[str, Any]:
-        """Parse and validate the request body for an aggregation named query.
+    def _validate_non_paginated_event_body(
+        body: str | None, family: QueryFamily
+    ) -> NonPaginatedQueryParams | dict[str, Any]:
+        """Parse and validate the request body for a non-paginated named query.
         Args:
             body: The raw request body (JSON string) from the API Gateway event.
+            family: The discovered non-paginated query family.
         Returns:
-            The parsed_body `AggregationQueryParams`, or an `error_response` dict if validation fails.
+            The parsed_body `NonPaginatedQueryParams`, or an `error_response` dict if validation fails.
         """
         try:
             parsed_body = json.loads(body or "{}")
@@ -266,10 +267,14 @@ class HandlerNamedQuery:
 
         unsupported_fields = [field_name for field_name in ("cursor", "limit") if field_name in parsed_body]
         if unsupported_fields:
+            logger.warning(
+                "Request rejected: pagination fields are not supported for this query family.",
+                extra={"unsupported_fields": unsupported_fields, "query_family": family},
+            )
             return build_error_response(
                 400,
                 "validation",
-                f"Field(s) {', '.join(unsupported_fields)} are not supported for aggregation queries.",
+                f"Field(s) {', '.join(unsupported_fields)} are not supported for {family} queries.",
             )
 
         timestamp_start = parsed_body.get("timestamp_start")
@@ -289,7 +294,7 @@ class HandlerNamedQuery:
         if error_response := HandlerNamedQuery._validate_filters(parsed_body):
             return error_response
 
-        return AggregationQueryParams(
+        return NonPaginatedQueryParams(
             timestamp_start=timestamp_start,
             timestamp_end=timestamp_end,
             source_app=parsed_body.get("source_app"),

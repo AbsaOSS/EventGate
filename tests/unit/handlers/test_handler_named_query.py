@@ -24,7 +24,7 @@ from aiosql.utils import SQLLoadException, SQLParseException
 import pytest
 from pytest_mock import MockerFixture
 
-from src.handlers.handler_named_query import AggregationQueryParams, HandlerNamedQuery, JobsDetailQueryParams
+from src.handlers.handler_named_query import HandlerNamedQuery, JobsDetailQueryParams, NonPaginatedQueryParams
 from src.readers.aggregation_models import (
     AggregationsWindow,
     RunsJobsAggregations,
@@ -33,6 +33,7 @@ from src.readers.aggregation_models import (
     TenantBreakdown,
 )
 from src.readers.reader_postgres import ReaderPostgres
+from src.utils.observability import logger as powertools_logger
 
 
 @pytest.fixture
@@ -350,15 +351,19 @@ class TestHandlerAggregationQuery:
         )
         mock_reader.read_breakdowns.assert_not_called()
 
-    @pytest.mark.parametrize("query_name", ["runs_jobs_detail_aggregation", "runs_jobs_detail_breakdowns"])
-    def test_cursor_or_limit_in_body_returns_400(self, handler: HandlerNamedQuery, query_name: str) -> None:
-        """Test that `cursor`/`limit` are rejected (400) instead of silently ignored for aggregation queries."""
+    @pytest.mark.parametrize(
+        "query_name, family",
+        [("runs_jobs_detail_aggregation", "aggregation"), ("runs_jobs_detail_breakdowns", "breakdown")],
+    )
+    def test_cursor_or_limit_in_body_returns_400(
+        self, handler: HandlerNamedQuery, query_name: str, family: str
+    ) -> None:
+        """Reject pagination fields with a family-specific error."""
         response = handler.handle_request(_make_event(query_name=query_name, body={"cursor": 1, "limit": 10}))
 
         assert 400 == response["statusCode"]
         body = json.loads(response["body"])
-        assert "cursor" in body["errors"][0]["message"]
-        assert "limit" in body["errors"][0]["message"]
+        assert f"Field(s) cursor, limit are not supported for {family} queries." == body["errors"][0]["message"]
 
     def test_database_error_returns_500(self, handler: HandlerNamedQuery, mock_reader: MagicMock) -> None:
         """Test that a RuntimeError from `read_aggregations` returns 500."""
@@ -369,6 +374,7 @@ class TestHandlerAggregationQuery:
         assert 500 == response["statusCode"]
         body = json.loads(response["body"])
         assert "database" == body["errors"][0]["type"]
+        assert "Aggregation query failed." == body["errors"][0]["message"]
 
 
 class TestHandlerBreakdownQuery:
@@ -406,20 +412,25 @@ class TestHandlerBreakdownQuery:
 
         assert 500 == response["statusCode"]
         assert "database" == json.loads(response["body"])["errors"][0]["type"]
+        assert "Breakdown query failed." == json.loads(response["body"])["errors"][0]["message"]
         assert "private database detail" not in response["body"]
         assert 1 == len(caplog.records)
+        record = caplog.records[0]
+        assert "runs_jobs_detail_breakdowns" == record.query_name
+        assert "breakdown" == record.query_family
+        assert "public.cps.za.runs" == json.loads(powertools_logger.registered_formatter.format(record))["topic"]
 
 
-class TestValidateAggregationEventBody:
-    """Tests for `HandlerNamedQuery._validate_aggregation_event_body`."""
+class TestValidateNonPaginatedEventBody:
+    """Tests for `HandlerNamedQuery._validate_non_paginated_event_body`."""
 
     def test_returns_parsed_params_for_valid_body(self) -> None:
         """Test that a valid body with only `timestamp_start`/`timestamp_end` parses correctly."""
-        result = HandlerNamedQuery._validate_aggregation_event_body(
-            json.dumps({"timestamp_start": 1000, "timestamp_end": 2000})
+        result = HandlerNamedQuery._validate_non_paginated_event_body(
+            json.dumps({"timestamp_start": 1000, "timestamp_end": 2000}), "aggregation"
         )
 
-        assert AggregationQueryParams(1000, 2000) == result
+        assert NonPaginatedQueryParams(1000, 2000) == result
 
 
 class TestValidateEventPathParams:
