@@ -286,7 +286,9 @@ class TestReadNamedQuery:
             mock_session.return_value.client.return_value = mock_client
             mock_pg.connect.return_value = mock_conn
 
-            result_rows, pagination = reader.read_named_query(query_name="runs_jobs_detail", limit=50)
+            result_rows, pagination = reader.read_named_query(
+                query_name="runs_jobs_detail", timestamp_start=0, timestamp_end=1000, limit=50
+            )
             executed_params = mock_conn.cursor.return_value.__enter__.return_value.execute.call_args[0][1]
 
         assert 2 == len(result_rows)
@@ -294,6 +296,7 @@ class TestReadNamedQuery:
         assert False is pagination["has_more"]
         assert executed_params["source_app"] is None
         assert executed_params["tenant_id"] is None
+        assert (0, 1000) == (executed_params["ts_start"], executed_params["ts_end"])
 
     @pytest.mark.parametrize("cursor", [None, 100])
     def test_filters_reach_both_query_variants(
@@ -441,6 +444,21 @@ class TestReadAggregations:
             assert "MixedApp" == call.args[1]["source_app"]
             assert "MixedTenant" == call.args[1]["tenant_id"]
 
+    def test_timeline_error_rolls_back_the_shared_transaction(
+        self, reader: ReaderPostgres, mocker: MockerFixture
+    ) -> None:
+        connection = _make_mock_connection([("total_runs",)], [])
+        db_cursor = connection.cursor.return_value.__enter__.return_value
+        db_cursor.fetchone.return_value = (1,)
+        db_cursor.execute.side_effect = [None, None, pb.PsycopgError("timeline failed")]
+        mocker.patch.object(reader, "_require_connection_config")
+        mocker.patch.object(reader, "_get_connection", return_value=connection)
+
+        with pytest.raises(RuntimeError, match="Database aggregation query error: timeline failed"):
+            reader.read_aggregations("runs_jobs_detail_aggregation", 0, 1000)
+
+        connection.rollback.assert_called_once_with()
+
     def test_unknown_query_name_raises_runtime_error(self, reader: ReaderPostgres, pg_secret: dict[str, Any]) -> None:
         """Test that an unknown aggregation query_name raises RuntimeError."""
         with (
@@ -494,18 +512,19 @@ class TestReadBreakdowns:
         assert AggregationsWindow(2_000_000_000_000 - POSTGRES_DEFAULT_WINDOW_MS, 2_000_000_000_000) == result.window
         execute.assert_called_once()
 
-    def test_query_error_rolls_back_and_closes_connection(self, reader: ReaderPostgres, mocker: MockerFixture) -> None:
+    def test_query_error_is_preserved_when_rollback_fails(self, reader: ReaderPostgres, mocker: MockerFixture) -> None:
         connection = _make_mock_connection([], [])
         connection.cursor.return_value.__enter__.return_value.execute.side_effect = pb.PsycopgError("query failed")
+        connection.rollback.side_effect = pb.PsycopgError("rollback failed")
+        reader._connection = connection
         mocker.patch.object(reader, "_require_connection_config")
         mocker.patch.object(reader, "_get_connection", return_value=connection)
-        close = mocker.patch.object(reader, "_close_connection")
 
-        with pytest.raises(RuntimeError, match="Database breakdown query error"):
+        with pytest.raises(RuntimeError, match="Database breakdown query error: query failed"):
             reader.read_breakdowns("runs_jobs_detail_breakdowns")
 
         connection.rollback.assert_called_once_with()
-        close.assert_called_once_with()
+        assert reader._connection is None
 
 
 def _make_mock_multi_query_connection(

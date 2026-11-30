@@ -22,6 +22,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.readers.reader_postgres import ReaderPostgres
+from src.utils.constants import POSTGRES_DEFAULT_WINDOW_MS
 from src.writers.writer import HealthCheckError
 import src.utils.postgres_base as pb
 
@@ -171,6 +172,7 @@ class TestReadStats:
         with (
             patch("boto3.Session") as mock_session,
             patch.object(pb, "psycopg2") as mock_pg,
+            patch("src.readers.reader_postgres.time.time", return_value=2_000_000_000),
         ):
             mock_client = MagicMock()
             mock_client.get_secret_value.return_value = {"SecretString": json.dumps(pg_secret)}
@@ -178,6 +180,7 @@ class TestReadStats:
             mock_pg.connect.return_value = mock_conn
 
             result_rows, pagination = reader.read_stats(limit=50)
+            params = mock_conn.cursor.return_value.__enter__.return_value.execute.call_args.args[1]
 
         assert 2 == len(result_rows)
         assert "ev1" == result_rows[0]["event_id"]
@@ -185,6 +188,10 @@ class TestReadStats:
         assert "run_status" in result_rows[0]
         assert False is pagination["has_more"]
         assert 50 == pagination["limit"]
+        assert (2_000_000_000_000 - POSTGRES_DEFAULT_WINDOW_MS, 2_000_000_000_000) == (
+            params["ts_start"],
+            params["ts_end"],
+        )
 
     def test_has_more_when_extra_row_returned(self, reader: ReaderPostgres, pg_secret: dict[str, Any]) -> None:
         """Test that has_more is True when more rows than limit exist."""

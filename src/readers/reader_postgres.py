@@ -18,6 +18,8 @@
 
 import logging
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import cached_property
 from typing import Any
@@ -122,22 +124,16 @@ class ReaderPostgres(PostgresBase):
         self._require_connection_config()
 
         limit = max(1, min(limit, POSTGRES_MAX_LIMIT))
-        now_ms = int(time.time() * 1000)  # Milliseconds since the Unix epoch.
-        ts_start = timestamp_start if timestamp_start is not None else (now_ms - POSTGRES_DEFAULT_WINDOW_MS)
-        ts_end = timestamp_end if timestamp_end is not None else now_ms
+        ts_start, ts_end = self._resolve_window(timestamp_start, timestamp_end)
 
         started_at = time.perf_counter()
         logger.debug(
             "Running stats query.",
             extra={"ts_start": ts_start, "ts_end": ts_end, "cursor": cursor, "limit": limit},
         )
-        try:
-            col_names, raw_rows = self._execute_with_retry(
-                lambda conn: self._run_stats_query(conn, ts_start, ts_end, cursor, limit)
-            )
-        except PsycopgError as exc:
-            self._close_connection()
-            raise RuntimeError(f"Database query error: {exc}") from exc
+        col_names, raw_rows = self._execute_read(
+            lambda conn: self._run_stats_query(conn, ts_start, ts_end, cursor, limit), "Database query error"
+        )
 
         rows = [dict(zip(col_names, row, strict=True)) for row in raw_rows]
 
@@ -176,31 +172,12 @@ class ReaderPostgres(PostgresBase):
         limit: int,
     ) -> RawQueryResult:
         """Execute the stats SQL query and return column names and raw rows."""
-        try:
-            with connection.cursor() as db_cursor:
-                if cursor is not None:
-                    db_cursor.execute(
-                        getattr(self._queries, "get_stats_with_cursor").sql,
-                        {"ts_start": ts_start, "ts_end": ts_end, "cursor_id": cursor, "lim": limit + 1},
-                    )
-                else:
-                    db_cursor.execute(
-                        getattr(self._queries, "get_stats").sql,
-                        {"ts_start": ts_start, "ts_end": ts_end, "lim": limit + 1},
-                    )
-                if db_cursor.description is None:
-                    raise RuntimeError("Stats query returned no result description.")
-                col_names = [desc[0] for desc in db_cursor.description]
-                raw_rows = db_cursor.fetchall()
-        finally:
-            # PostgreSQL (psycopg2) wraps every statement, including SELECT, in an implicit transaction.
-            # Without an explicit commit or rollback, the connection stays "idle in transaction".
-            try:
-                connection.rollback()
-            except PsycopgError:
-                logger.debug("Failed to close the implicit transaction. Closing cached connection.", exc_info=True)
-                self._close_connection()
-        return col_names, raw_rows
+        query_name = "get_stats_with_cursor" if cursor is not None else "get_stats"
+        sql = getattr(self._queries, query_name).sql
+        params = {"ts_start": ts_start, "ts_end": ts_end, "lim": limit + 1}
+        if cursor is not None:
+            params["cursor_id"] = cursor
+        return self._run_query(connection, sql, params)
 
     def read_named_query(
         self,
@@ -233,23 +210,18 @@ class ReaderPostgres(PostgresBase):
         self._require_connection_config()
 
         limit = max(1, min(limit, POSTGRES_MAX_LIMIT))
-        now_ms = int(time.time() * 1000)  # Milliseconds since the Unix epoch.
-        ts_start = timestamp_start if timestamp_start is not None else (now_ms - POSTGRES_DEFAULT_WINDOW_MS)
-        ts_end = timestamp_end if timestamp_end is not None else now_ms
+        ts_start, ts_end = self._resolve_window(timestamp_start, timestamp_end)
 
         queries = getattr(self._queries, "jobs_detail")
         sql = getattr(queries, query_name).sql
         sql_with_cursor = getattr(queries, f"{query_name}_with_cursor").sql
 
-        try:
-            col_names, raw_rows = self._execute_with_retry(
-                lambda conn: self._run_named_query(
-                    conn, sql, sql_with_cursor, ts_start, ts_end, cursor, limit, source_app, tenant_id
-                )
-            )
-        except PsycopgError as exc:
-            self._close_connection()
-            raise RuntimeError(f"Database query error: {exc}") from exc
+        col_names, raw_rows = self._execute_read(
+            lambda conn: self._run_named_query(
+                conn, sql, sql_with_cursor, ts_start, ts_end, cursor, limit, source_app, tenant_id
+            ),
+            "Database query error",
+        )
 
         rows = [dict(zip(col_names, row, strict=True)) for row in raw_rows]
 
@@ -296,29 +268,42 @@ class ReaderPostgres(PostgresBase):
             params["cursor_id"] = cursor
         return self._run_query(connection, sql_with_cursor if cursor is not None else sql, params)
 
+    @contextmanager
+    def _read_cursor(self, connection: psycopg2.extensions.connection) -> Iterator[psycopg2.extensions.cursor]:
+        """Close the read cursor and release its transaction on every exit."""
+        try:
+            with connection.cursor() as db_cursor:
+                yield db_cursor
+        finally:
+            # Closing the cursor alone leaves SELECT's implicit transaction open.
+            try:
+                connection.rollback()
+            except PsycopgError:
+                logger.debug("Failed to close the implicit transaction. Closing cached connection.", exc_info=True)
+                self._close_connection()
+
     def _run_query(
         self,
         connection: psycopg2.extensions.connection,
         sql: str,
         params: dict[str, Any],
     ) -> RawQueryResult:
-        """Execute one named SELECT and release its implicit read-only transaction."""
-        try:
-            with connection.cursor() as db_cursor:
-                db_cursor.execute(sql, params)
-                if db_cursor.description is None:
-                    raise RuntimeError("Named query returned no result description.")
-                col_names = [desc[0] for desc in db_cursor.description]
-                raw_rows = db_cursor.fetchall()
-        finally:
-            # PostgreSQL (psycopg2) wraps every statement, including SELECT, in an implicit transaction.
-            # Without an explicit commit or rollback, the connection stays "idle in transaction".
-            try:
-                connection.rollback()
-            except PsycopgError:
-                logger.debug("Failed to close the implicit transaction. Closing cached connection.", exc_info=True)
-                self._close_connection()
+        """Execute one SELECT and release its implicit read-only transaction."""
+        with self._read_cursor(connection) as db_cursor:
+            db_cursor.execute(sql, params)
+            if db_cursor.description is None:
+                raise RuntimeError("Query returned no result description.")
+            col_names = [desc[0] for desc in db_cursor.description]
+            raw_rows = db_cursor.fetchall()
         return col_names, raw_rows
+
+    def _execute_read[T](self, operation: Callable[[psycopg2.extensions.connection], T], error_label: str) -> T:
+        """Run a read with retry; on `PsycopgError` close the cached connection and raise `RuntimeError`."""
+        try:
+            return self._execute_with_retry(operation)
+        except PsycopgError as exc:
+            self._close_connection()
+            raise RuntimeError(f"{error_label}: {exc}") from exc
 
     @staticmethod
     def _resolve_window(timestamp_start: int | None, timestamp_end: int | None) -> tuple[int, int]:
@@ -362,15 +347,12 @@ class ReaderPostgres(PostgresBase):
         summary_sql = getattr(queries, f"{query_name}_summary").sql
         timeline_sql = getattr(queries, f"{query_name}_{timeline_suffix}").sql
 
-        try:
-            summary_row, timeline_rows = self._execute_with_retry(
-                lambda conn: self._run_aggregation_queries(
-                    conn, summary_sql, timeline_sql, ts_start, ts_end, source_app, tenant_id
-                )
-            )
-        except PsycopgError as exc:
-            self._close_connection()
-            raise RuntimeError(f"Database aggregation query error: {exc}") from exc
+        summary_row, timeline_rows = self._execute_read(
+            lambda conn: self._run_aggregation_queries(
+                conn, summary_sql, timeline_sql, ts_start, ts_end, source_app, tenant_id
+            ),
+            "Database aggregation query error",
+        )
 
         aggregations = self._build_aggregations(ts_start, ts_end, bucket, summary_row, timeline_rows)
 
@@ -405,11 +387,9 @@ class ReaderPostgres(PostgresBase):
         sql = getattr(getattr(self._queries, "breakdown"), query_name).sql
         params = {"ts_start": ts_start, "ts_end": ts_end, "source_app": source_app, "tenant_id": tenant_id}
 
-        try:
-            columns, raw_rows = self._execute_with_retry(lambda conn: self._run_query(conn, sql, params))
-        except PsycopgError as exc:
-            self._close_connection()
-            raise RuntimeError(f"Database breakdown query error: {exc}") from exc
+        columns, raw_rows = self._execute_read(
+            lambda conn: self._run_query(conn, sql, params), "Database breakdown query error"
+        )
 
         by_tenant: list[TenantBreakdown] = []
         by_source: list[SourceBreakdown] = []
@@ -445,31 +425,22 @@ class ReaderPostgres(PostgresBase):
             "source_app": source_app,
             "tenant_id": tenant_id,
         }
-        try:
-            with connection.cursor() as db_cursor:
-                db_cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-                # Summary: single aggregate row for the whole window.
-                db_cursor.execute(summary_sql, params)
-                if db_cursor.description is None:
-                    raise RuntimeError("Aggregation query returned no result description.")
-                summary_cols = [desc[0] for desc in db_cursor.description]
-                summary_values = db_cursor.fetchone()
-                summary_row = dict(zip(summary_cols, summary_values, strict=True)) if summary_values else {}
+        with self._read_cursor(connection) as db_cursor:
+            db_cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            # Summary: single aggregate row for the whole window.
+            db_cursor.execute(summary_sql, params)
+            if db_cursor.description is None:
+                raise RuntimeError("Aggregation query returned no result description.")
+            summary_cols = [desc[0] for desc in db_cursor.description]
+            summary_values = db_cursor.fetchone()
+            summary_row = dict(zip(summary_cols, summary_values, strict=True)) if summary_values else {}
 
-                # Timeline: bucketed rows for the heatmap.
-                db_cursor.execute(timeline_sql, params)
-                if db_cursor.description is None:
-                    raise RuntimeError("Timeline query returned no result description.")
-                timeline_cols = [desc[0] for desc in db_cursor.description]
-                timeline_rows = [dict(zip(timeline_cols, row, strict=True)) for row in db_cursor.fetchall()]
-        finally:
-            # PostgreSQL (psycopg2) wraps every statement, including SELECT, in an implicit transaction.
-            # Without an explicit commit or rollback, the connection stays "idle in transaction".
-            try:
-                connection.rollback()
-            except PsycopgError:
-                logger.debug("Failed to close the implicit transaction. Closing cached connection.", exc_info=True)
-                self._close_connection()
+            # Timeline: bucketed rows for the heatmap.
+            db_cursor.execute(timeline_sql, params)
+            if db_cursor.description is None:
+                raise RuntimeError("Timeline query returned no result description.")
+            timeline_cols = [desc[0] for desc in db_cursor.description]
+            timeline_rows = [dict(zip(timeline_cols, row, strict=True)) for row in db_cursor.fetchall()]
         return summary_row, timeline_rows
 
     @staticmethod

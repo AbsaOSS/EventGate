@@ -24,12 +24,12 @@ from typing import Any
 from src.readers.query_catalog import QueryFamily
 from src.readers.reader_postgres import ReaderPostgres
 from src.utils.constants import POSTGRES_DEFAULT_LIMIT, SUPPORTED_STATS_TOPICS
-from src.utils.observability import append_request_context
 from src.utils.utils import (
     build_aggregations_response,
     build_breakdowns_response,
     build_error_response,
     build_success_response,
+    resolve_request_topic,
 )
 
 logger = logging.getLogger(__name__)
@@ -91,10 +91,12 @@ class HandlerNamedQuery:
         Returns:
             API Gateway response dict.
         """
+        topic_name, topic_error = resolve_request_topic(event)
+        if topic_error is not None:
+            return topic_error
+
         path_params = event.get("pathParameters") or {}
-        topic_name = path_params.get("topic_name", "").lower()
         query_name = path_params.get("query_name", "").lower()
-        append_request_context(topic=topic_name)
 
         if error_response := self._validate_event_path_params(topic_name, query_name):
             return error_response
@@ -184,9 +186,6 @@ class HandlerNamedQuery:
         Returns:
             An `error_response` dict if validation fails, or `None` if valid.
         """
-        if not topic_name:
-            return build_error_response(400, "validation", "Missing path parameter 'topic_name'.")
-
         if topic_name not in self.topics:
             return build_error_response(404, "topic", f"Topic '{topic_name}' not found.")
 

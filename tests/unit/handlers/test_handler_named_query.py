@@ -439,7 +439,6 @@ class TestValidateEventPathParams:
     @pytest.mark.parametrize(
         "path_params, expected_status, expected_message_fragment",
         [
-            pytest.param({"query_name": "runs_jobs_detail"}, 400, "topic_name", id="missing_topic_name"),
             pytest.param(
                 {"topic_name": "nonexistent.topic", "query_name": "runs_jobs_detail"},
                 404,
