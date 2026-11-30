@@ -199,15 +199,54 @@ class HandlerNamedQuery:
             An `error_response` dict if validation fails, or `None` if valid.
         """
         if topic_name not in self.topics:
+            logger.warning("Request rejected: unknown topic.", extra={"known_topics": sorted(self.topics)})
             return build_error_response(404, "topic", f"Topic '{topic_name}' not found.")
 
         if topic_name not in SUPPORTED_STATS_TOPICS:
+            logger.warning("Request rejected: topic is not supported for stats.")
             return build_error_response(400, "validation", f"Topic '{topic_name}' is not supported.")
 
         if not query_name:
+            logger.warning("Request rejected: path parameter 'query_name' is missing.")
             return build_error_response(400, "validation", "Missing path parameter 'query_name'.")
 
         return None
+
+    @staticmethod
+    def _parse_json_object(body: str | None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Parse the request body as a JSON object.
+        Args:
+            body: The raw request body (JSON string) from the API Gateway event, or `None`.
+        Returns:
+            Tuple of (parsed_body, error_response); exactly one of them is `None`.
+        """
+        try:
+            parsed_body = json.loads(body or "{}")
+        except (json.JSONDecodeError, TypeError):
+            logger.warning("Request rejected: request body is not valid JSON.")
+            return None, build_error_response(400, "validation", "Request body must be valid JSON.")
+
+        if not isinstance(parsed_body, dict):
+            logger.warning("Request rejected: request body is not a JSON object.")
+            return None, build_error_response(400, "validation", "Request body must be a JSON object.")
+
+        return parsed_body, None
+
+    @staticmethod
+    def _validate_window_and_filters(parsed_body: dict[str, Any], int_fields: tuple[str, ...]) -> dict[str, Any] | None:
+        """Validate integer fields, timestamp order, and string filters shared by all named queries."""
+        for field_name in int_fields:
+            value = parsed_body.get(field_name)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+                logger.warning("Request rejected: field must be an integer.", extra={"field": field_name})
+                return build_error_response(400, "validation", f"Field '{field_name}' must be an integer.")
+
+        if error_response := HandlerNamedQuery._validate_timestamp_order(
+            parsed_body.get("timestamp_start"), parsed_body.get("timestamp_end")
+        ):
+            return error_response
+
+        return HandlerNamedQuery._validate_filters(parsed_body)
 
     @staticmethod
     def _validate_jobs_detail_event_body(body: str | None) -> JobsDetailQueryParams | dict[str, Any]:
@@ -217,41 +256,24 @@ class HandlerNamedQuery:
         Returns:
             The parsed_body `JobsDetailQueryParams`, or an `error_response` dict if validation fails.
         """
-        try:
-            parsed_body = json.loads(body or "{}")
-        except (json.JSONDecodeError, TypeError):
-            return build_error_response(400, "validation", "Request body must be valid JSON.")
+        parsed_body, error_response = HandlerNamedQuery._parse_json_object(body)
+        if parsed_body is None:
+            return error_response or {}
 
-        if not isinstance(parsed_body, dict):
-            return build_error_response(400, "validation", "Request body must be a JSON object.")
+        if error_response := HandlerNamedQuery._validate_window_and_filters(
+            parsed_body, ("timestamp_start", "timestamp_end", "cursor")
+        ):
+            return error_response
 
-        timestamp_start = parsed_body.get("timestamp_start")
-        timestamp_end = parsed_body.get("timestamp_end")
-        cursor = parsed_body.get("cursor")
-        limit: int = parsed_body.get("limit", POSTGRES_DEFAULT_LIMIT)
-
-        int_fields = (
-            (timestamp_start, "timestamp_start"),
-            (timestamp_end, "timestamp_end"),
-            (cursor, "cursor"),
-        )
-        for value, field_name in int_fields:
-            if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
-                return build_error_response(400, "validation", f"Field '{field_name}' must be an integer.")
-
+        limit: Any = parsed_body.get("limit", POSTGRES_DEFAULT_LIMIT)
         if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            logger.warning("Request rejected: field 'limit' is not a positive integer.")
             return build_error_response(400, "validation", "Field 'limit' must be a positive integer.")
 
-        if error_response := HandlerNamedQuery._validate_timestamp_order(timestamp_start, timestamp_end):
-            return error_response
-
-        if error_response := HandlerNamedQuery._validate_filters(parsed_body):
-            return error_response
-
         return JobsDetailQueryParams(
-            timestamp_start=timestamp_start,
-            timestamp_end=timestamp_end,
-            cursor=cursor,
+            timestamp_start=parsed_body.get("timestamp_start"),
+            timestamp_end=parsed_body.get("timestamp_end"),
+            cursor=parsed_body.get("cursor"),
             limit=limit,
             source_app=parsed_body.get("source_app"),
             tenant_id=parsed_body.get("tenant_id"),
@@ -268,13 +290,9 @@ class HandlerNamedQuery:
         Returns:
             The parsed_body `NonPaginatedQueryParams`, or an `error_response` dict if validation fails.
         """
-        try:
-            parsed_body = json.loads(body or "{}")
-        except (json.JSONDecodeError, TypeError):
-            return build_error_response(400, "validation", "Request body must be valid JSON.")
-
-        if not isinstance(parsed_body, dict):
-            return build_error_response(400, "validation", "Request body must be a JSON object.")
+        parsed_body, error_response = HandlerNamedQuery._parse_json_object(body)
+        if parsed_body is None:
+            return error_response or {}
 
         unsupported_fields = [field_name for field_name in ("cursor", "limit") if field_name in parsed_body]
         if unsupported_fields:
@@ -288,26 +306,14 @@ class HandlerNamedQuery:
                 f"Field(s) {', '.join(unsupported_fields)} are not supported for {family} queries.",
             )
 
-        timestamp_start = parsed_body.get("timestamp_start")
-        timestamp_end = parsed_body.get("timestamp_end")
-
-        int_fields = (
-            (timestamp_start, "timestamp_start"),
-            (timestamp_end, "timestamp_end"),
-        )
-        for value, field_name in int_fields:
-            if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
-                return build_error_response(400, "validation", f"Field '{field_name}' must be an integer.")
-
-        if error_response := HandlerNamedQuery._validate_timestamp_order(timestamp_start, timestamp_end):
-            return error_response
-
-        if error_response := HandlerNamedQuery._validate_filters(parsed_body):
+        if error_response := HandlerNamedQuery._validate_window_and_filters(
+            parsed_body, ("timestamp_start", "timestamp_end")
+        ):
             return error_response
 
         return NonPaginatedQueryParams(
-            timestamp_start=timestamp_start,
-            timestamp_end=timestamp_end,
+            timestamp_start=parsed_body.get("timestamp_start"),
+            timestamp_end=parsed_body.get("timestamp_end"),
             source_app=parsed_body.get("source_app"),
             tenant_id=parsed_body.get("tenant_id"),
         )

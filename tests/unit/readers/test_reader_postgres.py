@@ -266,6 +266,24 @@ class TestReadStats:
         assert 100 == executed_params["cursor_id"]
 
 
+class TestPaginate:
+    """Tests for keyset pagination shaping."""
+
+    def test_trims_extra_row_and_sets_next_cursor(self) -> None:
+        """The `limit + 1` row signals more data and the cursor is the last kept `internal_id`."""
+        rows, pagination = ReaderPostgres._paginate(["internal_id"], [(3,), (2,), (1,)], 2)
+
+        assert [{"internal_id": 3}, {"internal_id": 2}] == rows
+        assert {"cursor": 2, "has_more": True, "limit": 2} == pagination
+
+    def test_last_page_has_no_cursor(self) -> None:
+        """A page within the limit reports no further data."""
+        rows, pagination = ReaderPostgres._paginate(["internal_id"], [(1,)], 2)
+
+        assert [{"internal_id": 1}] == rows
+        assert {"cursor": None, "has_more": False, "limit": 2} == pagination
+
+
 class TestFormatRow:
     """Tests for computed column formatting."""
 

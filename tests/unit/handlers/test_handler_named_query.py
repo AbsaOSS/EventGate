@@ -286,8 +286,31 @@ class TestHandlerNamedQueryValidation:
 
         assert 400 == response["statusCode"]
 
+    @pytest.mark.parametrize(
+        "event_kwargs, expected_message",
+        [
+            ({"topic": "nonexistent.topic"}, "Request rejected: unknown topic."),
+            ({"topic": "public.cps.za.test"}, "Request rejected: topic is not supported for stats."),
+            ({"body": "not json"}, "Request rejected: request body is not valid JSON."),
+            ({"body": "[1]"}, "Request rejected: request body is not a JSON object."),
+            ({"body": {"cursor": "bad"}}, "Request rejected: field must be an integer."),
+            ({"body": {"limit": 0}}, "Request rejected: field 'limit' is not a positive integer."),
+        ],
+    )
+    def test_rejected_request_logs_exactly_one_warning(
+        self,
+        handler: HandlerNamedQuery,
+        caplog: pytest.LogCaptureFixture,
+        event_kwargs: dict[str, Any],
+        expected_message: str,
+    ) -> None:
+        """Every rejected request is explained by exactly one warning."""
+        with caplog.at_level(logging.WARNING, logger="src.handlers.handler_named_query"):
+            response = handler.handle_request(_make_event(**event_kwargs))
 
-class TestHandlerNamedQueryErrors:
+        assert response["statusCode"] in (400, 404)
+        assert [expected_message] == [record.getMessage() for record in caplog.records]
+
     """Tests for error handling."""
 
     def test_database_error_returns_500(self, handler: HandlerNamedQuery, mock_reader: MagicMock) -> None:

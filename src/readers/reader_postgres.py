@@ -160,29 +160,14 @@ class ReaderPostgres(PostgresBase):
             "Database query error",
         )
 
-        rows = [dict(zip(col_names, row, strict=True)) for row in raw_rows]
-
-        has_more = len(rows) > limit
-        if has_more:
-            rows = rows[:limit]
-
-        next_cursor: int | None = None
-        if has_more and rows:
-            next_cursor = rows[-1]["internal_id"]
-
+        rows, pagination = self._paginate(col_names, raw_rows, limit)
         rows = [self._format_row(row) for row in rows]
-
-        pagination: Pagination = {
-            "cursor": next_cursor,
-            "has_more": has_more,
-            "limit": limit,
-        }
 
         logger.debug(
             "Stats query returned rows.",
             extra={
                 "row_count": len(rows),
-                "has_more": has_more,
+                "has_more": pagination["has_more"],
                 "query_duration_ms": round((time.perf_counter() - started_at) * 1000, 2),
             },
         )
@@ -224,23 +209,8 @@ class ReaderPostgres(PostgresBase):
             "Database query error",
         )
 
-        rows = [dict(zip(col_names, row, strict=True)) for row in raw_rows]
-
-        has_more = len(rows) > limit
-        if has_more:
-            rows = rows[:limit]
-
-        next_cursor: int | None = None
-        if has_more and rows:
-            next_cursor = rows[-1]["internal_id"]
-
+        rows, pagination = self._paginate(col_names, raw_rows, limit)
         rows = [self._format_runs_jobs_detail_row(row) for row in rows]
-
-        pagination: Pagination = {
-            "cursor": next_cursor,
-            "has_more": has_more,
-            "limit": limit,
-        }
 
         logger.debug(
             "Jobs detail query returned rows.", extra={"query_name": "runs_jobs_detail", "row_count": len(rows)}
@@ -283,6 +253,14 @@ class ReaderPostgres(PostgresBase):
                 logger.debug("Failed to close the implicit transaction. Closing cached connection.", exc_info=True)
                 self._close_connection()
 
+    @staticmethod
+    def _fetch(db_cursor: psycopg2.extensions.cursor, sql: str, params: dict[str, Any]) -> RawQueryResult:
+        """Execute one SELECT on an open cursor and return its column names and rows."""
+        db_cursor.execute(sql, params)
+        if db_cursor.description is None:
+            raise RuntimeError("Query returned no result description.")
+        return [desc[0] for desc in db_cursor.description], db_cursor.fetchall()
+
     def _run_query(
         self,
         connection: psycopg2.extensions.connection,
@@ -291,12 +269,17 @@ class ReaderPostgres(PostgresBase):
     ) -> RawQueryResult:
         """Execute one SELECT and release its implicit read-only transaction."""
         with self._read_cursor(connection) as db_cursor:
-            db_cursor.execute(sql, params)
-            if db_cursor.description is None:
-                raise RuntimeError("Query returned no result description.")
-            col_names = [desc[0] for desc in db_cursor.description]
-            raw_rows = db_cursor.fetchall()
-        return col_names, raw_rows
+            return self._fetch(db_cursor, sql, params)
+
+    @staticmethod
+    def _paginate(col_names: list[str], raw_rows: list[DbRow], limit: int) -> tuple[list[dict[str, Any]], Pagination]:
+        """Turn raw rows fetched with `limit + 1` into row dicts and keyset pagination info."""
+        rows = [dict(zip(col_names, row, strict=True)) for row in raw_rows]
+        has_more = len(rows) > limit
+        if has_more:
+            rows = rows[:limit]
+        next_cursor = rows[-1]["internal_id"] if has_more and rows else None
+        return rows, {"cursor": next_cursor, "has_more": has_more, "limit": limit}
 
     def _execute_read[T](self, operation: Callable[[psycopg2.extensions.connection], T], error_label: str) -> T:
         """Run a read with retry; on `PsycopgError` close the cached connection and raise `RuntimeError`."""
@@ -428,20 +411,10 @@ class ReaderPostgres(PostgresBase):
         }
         with self._read_cursor(connection) as db_cursor:
             db_cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            # Summary: single aggregate row for the whole window.
-            db_cursor.execute(summary_sql, params)
-            if db_cursor.description is None:
-                raise RuntimeError("Aggregation query returned no result description.")
-            summary_cols = [desc[0] for desc in db_cursor.description]
-            summary_values = db_cursor.fetchone()
-            summary_row = dict(zip(summary_cols, summary_values, strict=True)) if summary_values else {}
-
-            # Timeline: bucketed rows for the heatmap.
-            db_cursor.execute(timeline_sql, {**params, "bucket": bucket})
-            if db_cursor.description is None:
-                raise RuntimeError("Timeline query returned no result description.")
-            timeline_cols = [desc[0] for desc in db_cursor.description]
-            timeline_rows = [dict(zip(timeline_cols, row, strict=True)) for row in db_cursor.fetchall()]
+            summary_cols, summary_raw = self._fetch(db_cursor, summary_sql, params)
+            timeline_cols, timeline_raw = self._fetch(db_cursor, timeline_sql, {**params, "bucket": bucket})
+        summary_row = dict(zip(summary_cols, summary_raw[0], strict=True)) if summary_raw else {}
+        timeline_rows = [dict(zip(timeline_cols, row, strict=True)) for row in timeline_raw]
         return summary_row, timeline_rows
 
     @staticmethod
