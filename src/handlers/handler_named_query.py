@@ -19,10 +19,9 @@
 import json
 import logging
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import Any, Literal
 
-from src.readers.query_catalog import QueryFamily
-from src.readers.reader_postgres import ReaderPostgres
+from src.readers.reader_postgres import QueryConfigurationError, ReaderPostgres
 from src.utils.constants import POSTGRES_DEFAULT_LIMIT, SUPPORTED_STATS_TOPICS
 from src.utils.utils import (
     build_aggregations_response,
@@ -34,11 +33,12 @@ from src.utils.utils import (
 
 logger = logging.getLogger(__name__)
 
+type NonPaginatedFamily = Literal["aggregation", "breakdown"]
+
 
 @dataclass(frozen=True)
 class JobsDetailQueryParams:
-    """Validated query parameters ready to pass to `read_named_query`.
-
+    """Validated query parameters ready to pass to `read_jobs_detail`.
     Attributes:
         timestamp_start: Start of time window in epoch milliseconds, or `None` for the default.
         timestamp_end: End of time window in epoch milliseconds, or `None` for the default.
@@ -59,7 +59,6 @@ class JobsDetailQueryParams:
 @dataclass(frozen=True)
 class NonPaginatedQueryParams:
     """Validated window/filter parameters for aggregation and breakdown queries.
-
     Attributes:
         timestamp_start: Start of time window in epoch milliseconds.
         timestamp_end: End of time window in epoch milliseconds.
@@ -83,6 +82,11 @@ class HandlerNamedQuery:
     ) -> None:
         self.topics = topics
         self.reader_postgres = reader_postgres
+        self._query_routes = {
+            "runs_jobs_detail": self._handle_jobs_detail_query,
+            "runs_jobs_detail_aggregation": self._handle_aggregation_query,
+            "runs_jobs_detail_breakdowns": self._handle_breakdown_query,
+        }
 
     def handle_request(self, event: dict[str, Any]) -> dict[str, Any]:
         """Handle POST /stats/{topic_name}/query/{query_name} requests.
@@ -101,25 +105,21 @@ class HandlerNamedQuery:
         if error_response := self._validate_event_path_params(topic_name, query_name):
             return error_response
 
+        route = self._query_routes.get(query_name)
+        if route is None:
+            logger.warning("Request rejected: query is not supported.", extra={"query_name": query_name})
+            return build_error_response(400, "validation", f"Query '{query_name}' is not supported.")
+
         try:
-            family = self.reader_postgres.get_query_family(query_name)
-        except RuntimeError:
+            return route(event.get("body"), query_name)
+        except QueryConfigurationError:
             logger.exception("Internal configuration error.", extra={"query_name": query_name})
             return build_error_response(
                 500, "configuration", "Internal configuration error. Please contact the service owners."
             )
 
-        if family is None:
-            logger.warning("Request rejected: query is not supported.", extra={"query_name": query_name})
-            return build_error_response(400, "validation", f"Query '{query_name}' is not supported.")
-
-        if family in ("aggregation", "breakdown"):
-            return self._handle_non_paginated_query(event.get("body"), query_name, family)
-
-        return self._handle_jobs_detail_query(event.get("body"), query_name)
-
     def _handle_jobs_detail_query(self, body: str | None, query_name: str) -> dict[str, Any]:
-        """Handle a discovered jobs-detail named query.
+        """Handle the paginated jobs-detail query.
         Args:
             body: The raw request body (JSON string) from the API Gateway event.
             query_name: The lower-cased, already-validated `query_name` path parameter.
@@ -131,8 +131,7 @@ class HandlerNamedQuery:
             return body_params
 
         try:
-            rows, pagination = self.reader_postgres.read_named_query(
-                query_name=query_name,
+            rows, pagination = self.reader_postgres.read_jobs_detail(
                 timestamp_start=body_params.timestamp_start,
                 timestamp_end=body_params.timestamp_end,
                 cursor=body_params.cursor,
@@ -140,18 +139,30 @@ class HandlerNamedQuery:
                 source_app=body_params.source_app,
                 tenant_id=body_params.tenant_id,
             )
+        except QueryConfigurationError:
+            raise
         except RuntimeError:
             logger.exception("Named query failed.", extra={"query_name": query_name, "query_family": "jobs_detail"})
             return build_error_response(500, "database", "Named query failed.")
 
         return build_success_response(rows, pagination)
 
-    def _handle_non_paginated_query(self, body: str | None, query_name: str, family: QueryFamily) -> dict[str, Any]:
-        """Handle a discovered window-wide aggregation or breakdown named query.
+    def _handle_aggregation_query(self, body: str | None, query_name: str) -> dict[str, Any]:
+        """Dispatch the aggregation route to the shared non-paginated handler."""
+        return self._handle_non_paginated_query(body, query_name, "aggregation")
+
+    def _handle_breakdown_query(self, body: str | None, query_name: str) -> dict[str, Any]:
+        """Dispatch the breakdown route to the shared non-paginated handler."""
+        return self._handle_non_paginated_query(body, query_name, "breakdown")
+
+    def _handle_non_paginated_query(
+        self, body: str | None, query_name: str, family: NonPaginatedFamily
+    ) -> dict[str, Any]:
+        """Handle a window-wide aggregation or breakdown query.
         Args:
             body: The raw request body (JSON string) from the API Gateway event.
             query_name: The lower-cased, already-validated `query_name` path parameter.
-            family: The discovered non-paginated query family.
+            family: The non-paginated response family.
         Returns:
             API Gateway response dict.
         """
@@ -166,12 +177,13 @@ class HandlerNamedQuery:
         )
         try:
             result = read(
-                query_name=query_name,
                 timestamp_start=body_params.timestamp_start,
                 timestamp_end=body_params.timestamp_end,
                 source_app=body_params.source_app,
                 tenant_id=body_params.tenant_id,
             )
+        except QueryConfigurationError:
+            raise
         except RuntimeError:
             logger.exception("Non-paginated query failed.", extra={"query_name": query_name, "query_family": family})
             return build_error_response(500, "database", f"{family.capitalize()} query failed.")
@@ -247,7 +259,7 @@ class HandlerNamedQuery:
 
     @staticmethod
     def _validate_non_paginated_event_body(
-        body: str | None, family: QueryFamily
+        body: str | None, family: NonPaginatedFamily
     ) -> NonPaginatedQueryParams | dict[str, Any]:
         """Parse and validate the request body for a non-paginated named query.
         Args:

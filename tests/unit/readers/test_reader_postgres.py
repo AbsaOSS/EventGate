@@ -192,6 +192,9 @@ class TestReadStats:
             params["ts_start"],
             params["ts_end"],
         )
+        assert {"cursor_id": None, "source_app": None, "tenant_id": None} == {
+            key: params[key] for key in ("cursor_id", "source_app", "tenant_id")
+        }
 
     def test_has_more_when_extra_row_returned(self, reader: ReaderPostgres, pg_secret: dict[str, Any]) -> None:
         """Test that has_more is True when more rows than limit exist."""
@@ -242,7 +245,7 @@ class TestReadStats:
             reader.read_stats()
 
     def test_cursor_filters_by_internal_id(self, reader: ReaderPostgres, pg_secret: dict[str, Any]) -> None:
-        """Test that passing cursor uses the cursor query variant."""
+        """Test that the shared detail query receives the stats cursor."""
         mock_conn = _make_mock_connection(_STATS_DESCRIPTION, [])
 
         with (

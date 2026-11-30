@@ -20,7 +20,7 @@ import logging
 from typing import Any
 from unittest.mock import MagicMock
 
-from aiosql.utils import SQLLoadException, SQLParseException
+from aiosql.utils import SQLParseException
 import pytest
 from pytest_mock import MockerFixture
 
@@ -40,8 +40,7 @@ from src.utils.observability import logger as powertools_logger
 def mock_reader() -> MagicMock:
     """Mock ReaderPostgres."""
     mock = MagicMock(spec=ReaderPostgres)
-    mock.get_query_family.side_effect = ReaderPostgres().get_query_family
-    mock.read_named_query.return_value = (
+    mock.read_jobs_detail.return_value = (
         [{"event_id": "ev1", "internal_id": 1, "status": "succeeded", "run_status": "succeeded"}],
         {"cursor": None, "has_more": False, "limit": 50},
     )
@@ -99,14 +98,13 @@ class TestHandlerNamedQuerySuccess:
         assert "pagination" in body
         assert "ev1" == body["data"][0]["event_id"]
 
-    def test_forwards_query_name_and_params_to_reader(self, handler: HandlerNamedQuery, mock_reader: MagicMock) -> None:
-        """Test that query_name and query params are forwarded to the reader."""
+    def test_forwards_params_to_reader(self, handler: HandlerNamedQuery, mock_reader: MagicMock) -> None:
+        """Test that query params are forwarded to the fixed reader operation."""
         event = _make_event(body={"timestamp_start": 1000, "timestamp_end": 2000, "cursor": 42, "limit": 25})
 
         handler.handle_request(event)
 
-        call_kwargs = mock_reader.read_named_query.call_args.kwargs
-        assert "runs_jobs_detail" == call_kwargs["query_name"]
+        call_kwargs = mock_reader.read_jobs_detail.call_args.kwargs
         assert 1000 == call_kwargs["timestamp_start"]
         assert 2000 == call_kwargs["timestamp_end"]
         assert 42 == call_kwargs["cursor"]
@@ -127,7 +125,7 @@ class TestHandlerNamedQueryValidation:
 
         assert 200 == response["statusCode"]
         read = {
-            "runs_jobs_detail": mock_reader.read_named_query,
+            "runs_jobs_detail": mock_reader.read_jobs_detail,
             "runs_jobs_detail_aggregation": mock_reader.read_aggregations,
             "runs_jobs_detail_breakdowns": mock_reader.read_breakdowns,
         }[query_name]
@@ -157,7 +155,7 @@ class TestHandlerNamedQueryValidation:
 
         assert 400 == response["statusCode"]
         assert f"Field '{field_name}' must be a string or null." == json.loads(response["body"])["errors"][0]["message"]
-        mock_reader.read_named_query.assert_not_called()
+        mock_reader.read_jobs_detail.assert_not_called()
         mock_reader.read_aggregations.assert_not_called()
         mock_reader.read_breakdowns.assert_not_called()
         assert ["Request rejected: query filter must be a string or null."] == [
@@ -182,7 +180,7 @@ class TestHandlerNamedQueryValidation:
             )
 
         assert 400 == response["statusCode"]
-        mock_reader.read_named_query.assert_not_called()
+        mock_reader.read_jobs_detail.assert_not_called()
         mock_reader.read_aggregations.assert_not_called()
         mock_reader.read_breakdowns.assert_not_called()
         assert ["Request rejected: timestamp_start exceeds timestamp_end."] == [
@@ -227,24 +225,24 @@ class TestHandlerNamedQueryValidation:
         "query_name",
         [
             "does_not_exist",
-            "get_stats",
             "runs_jobs_detail_cursor",
-            "runs_jobs_detail_with_cursor",
             "runs_jobs_detail_aggregation_summary",
-            "runs_jobs_detail_aggregation_timeline_hourly_cursor",
-            "runs_jobs_detail_breakdowns_cursor",
         ],
     )
     def test_unknown_query_name_returns_400(
-        self, handler: HandlerNamedQuery, query_name: str, caplog: pytest.LogCaptureFixture
+        self, topics: dict[str, dict[str, Any]], query_name: str, mocker: MockerFixture
     ) -> None:
-        """Test that an unknown query_name returns 400 (not 500)."""
-        with caplog.at_level(logging.WARNING):
-            response = handler.handle_request(_make_event(query_name=query_name))
+        """Reject unknown and internal names before loading SQL or accessing the database."""
+        load = mocker.patch("src.readers.reader_postgres.aiosql.from_path")
+        config = mocker.patch.object(ReaderPostgres, "_require_connection_config")
+        handler = HandlerNamedQuery(topics, ReaderPostgres())
+        response = handler.handle_request(_make_event(query_name=query_name))
 
         assert 400 == response["statusCode"]
         body = json.loads(response["body"])
         assert f"Query '{query_name}' is not supported." == body["errors"][0]["message"]
+        load.assert_not_called()
+        config.assert_not_called()
 
     def test_invalid_json_body_returns_400(self, handler: HandlerNamedQuery) -> None:
         """Test that non-JSON body returns 400."""
@@ -294,7 +292,7 @@ class TestHandlerNamedQueryErrors:
 
     def test_database_error_returns_500(self, handler: HandlerNamedQuery, mock_reader: MagicMock) -> None:
         """Test that database RuntimeError returns 500."""
-        mock_reader.read_named_query.side_effect = RuntimeError("Database query failed")
+        mock_reader.read_jobs_detail.side_effect = RuntimeError("Database query failed")
 
         response = handler.handle_request(_make_event())
 
@@ -303,18 +301,14 @@ class TestHandlerNamedQueryErrors:
         assert False is body["success"]
         assert "database" == body["errors"][0]["type"]
 
-    @pytest.mark.parametrize(
-        "error", [OSError("secret/path.sql"), SQLLoadException("secret", None), SQLParseException("secret")]
-    )
     def test_sql_configuration_failure_returns_sanitized_500(
         self,
         topics: dict[str, dict[str, Any]],
         mocker: MockerFixture,
         caplog: pytest.LogCaptureFixture,
-        error: Exception,
     ) -> None:
         """Test that a SQL load failure returns a sanitized 500 with one error log and no database access."""
-        mocker.patch("src.readers.query_catalog.aiosql.from_path", side_effect=error)
+        mocker.patch("src.readers.reader_postgres.aiosql.from_path", side_effect=SQLParseException("secret"))
         connection = mocker.patch.object(ReaderPostgres, "_get_connection")
         handler = HandlerNamedQuery(topics=topics, reader_postgres=ReaderPostgres())
 
@@ -343,7 +337,6 @@ class TestHandlerAggregationQuery:
         assert "pagination" not in body
         assert 1 == body["aggregations"]["total_runs"]
         mock_reader.read_aggregations.assert_called_once_with(
-            query_name="runs_jobs_detail_aggregation",
             timestamp_start=None,
             timestamp_end=None,
             source_app=None,
@@ -393,13 +386,12 @@ class TestHandlerBreakdownQuery:
             assert 4 == row["total"]
             assert row["failed"] > row["succeeded"]
         mock_reader.read_breakdowns.assert_called_once_with(
-            query_name="runs_jobs_detail_breakdowns",
             timestamp_start=None,
             timestamp_end=None,
             source_app=None,
             tenant_id=None,
         )
-        mock_reader.read_named_query.assert_not_called()
+        mock_reader.read_jobs_detail.assert_not_called()
         mock_reader.read_aggregations.assert_not_called()
 
     def test_database_error_is_sanitized_and_logged_once(
@@ -481,15 +473,13 @@ class TestValidateEventPathParams:
             ("public.cps.za.runs", "", 400),
         ],
     )
-    def test_invalid_path_bypasses_query_discovery(
+    def test_invalid_path_bypasses_reading(
         self, handler: HandlerNamedQuery, mock_reader: MagicMock, topic: str, query_name: str, expected_status: int
     ) -> None:
-        mock_reader.get_query_family.side_effect = AssertionError("Must not load SQL for an invalid path")
-
         response = handler.handle_request(_make_event(topic=topic, query_name=query_name))
 
         assert expected_status == response["statusCode"]
-        mock_reader.get_query_family.assert_not_called()
+        mock_reader.read_jobs_detail.assert_not_called()
 
     def test_returns_none_for_valid_params(self, handler: HandlerNamedQuery) -> None:
         """Test that valid path parameters return None (no error)."""

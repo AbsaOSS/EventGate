@@ -107,9 +107,7 @@ def test_timeline_buckets_are_utc_aligned(
         db_cursor.execute("SET TIME ZONE %s", ("Asia/Kathmandu",))
     connection.commit()
 
-    result = aggregation_reader.read_aggregations(
-        "runs_jobs_detail_aggregation", window_start, window_start + window_days * 24 * 60 * 60 * 1000
-    )
+    result = aggregation_reader.read_aggregations(window_start, window_start + window_days * 24 * 60 * 60 * 1000)
 
     assert 1 == result.total_runs
     assert 1 == result.timeline.entries[0].total
@@ -144,7 +142,7 @@ def test_aggregation_uses_one_snapshot_during_intervening_insert(
             return row
 
     connection.cursor_factory = InsertAfterSummaryCursor
-    first = aggregation_reader.read_aggregations("runs_jobs_detail_aggregation", timestamp, timestamp)
+    first = aggregation_reader.read_aggregations(timestamp, timestamp)
 
     # Both reads must still see only the original job, despite the committed insert between them.
     assert inserted
@@ -156,7 +154,7 @@ def test_aggregation_uses_one_snapshot_during_intervening_insert(
     assert 0 == sum(entry.failed for entry in first.timeline.entries)
     assert TRANSACTION_STATUS_IDLE == connection.get_transaction_status()
 
-    second = aggregation_reader.read_aggregations("runs_jobs_detail_aggregation", timestamp, timestamp)
+    second = aggregation_reader.read_aggregations(timestamp, timestamp)
 
     # The next transaction must see both jobs, including the newly committed failed job.
     assert 2 == second.total_runs
@@ -293,7 +291,6 @@ class TestNamedQueryBreakdowns:
         self, aggregation_reader: ReaderPostgres, breakdown_window: dict[str, int]
     ) -> None:
         result = aggregation_reader.read_breakdowns(
-            "runs_jobs_detail_breakdowns",
             breakdown_window["timestamp_end"] + 1,
             breakdown_window["timestamp_end"] + 2,
         )
