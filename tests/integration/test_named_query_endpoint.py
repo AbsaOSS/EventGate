@@ -129,19 +129,19 @@ def test_aggregation_uses_one_snapshot_during_intervening_insert(
     connection.rollback()
     inserted = False
 
-    class InsertAfterSummaryCursor(cursor):
-        """Commit a job through the separate ingestion connection after the first summary read."""
+    class InsertAfterFirstReadCursor(cursor):
+        """Commit a job through the separate ingestion connection after the first read (the summary)."""
 
-        def fetchone(self) -> tuple[Any, ...] | None:
+        def fetchall(self) -> list[tuple[Any, ...]]:
             nonlocal inserted
-            row = super().fetchone()
+            rows = super().fetchall()
             if not inserted:
                 # Commit a second job on another connection after the summary SELECT, before the timeline SELECT.
                 _post_job(eventgate_client, valid_token, "failed", None, "cq-snapshot-test", timestamp)
                 inserted = True
-            return row
+            return rows
 
-    connection.cursor_factory = InsertAfterSummaryCursor
+    connection.cursor_factory = InsertAfterFirstReadCursor
     first = aggregation_reader.read_aggregations(timestamp, timestamp)
 
     # Both reads must still see only the original job, despite the committed insert between them.
