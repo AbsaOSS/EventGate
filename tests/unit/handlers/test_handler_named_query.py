@@ -24,7 +24,7 @@ from aiosql.utils import SQLParseException
 import pytest
 from pytest_mock import MockerFixture
 
-from src.handlers.handler_named_query import HandlerNamedQuery, JobsDetailQueryParams, NonPaginatedQueryParams
+from src.handlers.handler_named_query import HandlerNamedQuery
 from src.readers.aggregation_models import (
     AggregationsWindow,
     RunsJobsAggregations,
@@ -69,7 +69,7 @@ def handler(
 
 def _make_event(
     topic: str = "public.cps.za.runs",
-    query_name: str = "runs_jobs_detail",
+    query_name: str | None = "runs_jobs_detail",
     body: Any = None,
 ) -> dict[str, Any]:
     """Build an API Gateway-style proxy event for a named query."""
@@ -88,8 +88,11 @@ class TestHandlerNamedQuerySuccess:
     """Tests for successful named queries."""
 
     def test_returns_200_with_data(self, handler: HandlerNamedQuery) -> None:
-        """Test successful query returns 200 with data and pagination."""
-        response = handler.handle_request(_make_event())
+        """Test an absent body returns 200 with data and pagination."""
+        event = _make_event()
+        del event["body"]
+
+        response = handler.handle_request(event)
 
         assert 200 == response["statusCode"]
         body = json.loads(response["body"])
@@ -104,11 +107,16 @@ class TestHandlerNamedQuerySuccess:
 
         handler.handle_request(event)
 
-        call_kwargs = mock_reader.read_jobs_detail.call_args.kwargs
-        assert 1000 == call_kwargs["timestamp_start"]
-        assert 2000 == call_kwargs["timestamp_end"]
-        assert 42 == call_kwargs["cursor"]
-        assert 25 == call_kwargs["limit"]
+        mock_reader.read_jobs_detail.assert_called_once_with(
+            timestamp_start=1000,
+            timestamp_end=2000,
+            cursor=42,
+            limit=25,
+            source_app=None,
+            tenant_id=None,
+        )
+        mock_reader.read_aggregations.assert_not_called()
+        mock_reader.read_breakdowns.assert_not_called()
 
 
 class TestHandlerNamedQueryValidation:
@@ -121,7 +129,8 @@ class TestHandlerNamedQueryValidation:
         self, handler: HandlerNamedQuery, mock_reader: MagicMock, query_name: str
     ) -> None:
         filters = {"source_app": "MixedApp", "tenant_id": "MixedTenant"}
-        response = handler.handle_request(_make_event(query_name=query_name, body=filters))
+        window = {"timestamp_start": 1000, "timestamp_end": 2000}
+        response = handler.handle_request(_make_event(query_name=query_name, body={**window, **filters}))
 
         assert 200 == response["statusCode"]
         read = {
@@ -129,7 +138,8 @@ class TestHandlerNamedQueryValidation:
             "runs_jobs_detail_aggregation": mock_reader.read_aggregations,
             "runs_jobs_detail_breakdowns": mock_reader.read_breakdowns,
         }[query_name]
-        assert filters == {field: read.call_args.kwargs[field] for field in filters}
+        pagination = {"cursor": None, "limit": 50} if query_name == "runs_jobs_detail" else {}
+        read.assert_called_once_with(**window, **filters, **pagination)
 
         response = handler.handle_request(_make_event(query_name=query_name))
 
@@ -187,17 +197,19 @@ class TestHandlerNamedQueryValidation:
             record.getMessage() for record in caplog.records
         ]
 
-    def test_unknown_topic_returns_404(self, handler: HandlerNamedQuery) -> None:
-        """Test that unknown topic returns 404."""
-        response = handler.handle_request(_make_event(topic="nonexistent.topic"))
+    def test_unknown_topic_returns_404(self, handler: HandlerNamedQuery, mock_reader: MagicMock) -> None:
+        """Reject an unknown topic before parsing the body or reading."""
+        response = handler.handle_request(_make_event(topic="nonexistent.topic", body="invalid json"))
 
         assert 404 == response["statusCode"]
+        assert [] == mock_reader.mock_calls
 
-    def test_unsupported_topic_returns_400(self, handler: HandlerNamedQuery) -> None:
+    def test_unsupported_topic_returns_400(self, handler: HandlerNamedQuery, mock_reader: MagicMock) -> None:
         """Test that a known but unsupported topic returns 400."""
         response = handler.handle_request(_make_event(topic="public.cps.za.test"))
 
         assert 400 == response["statusCode"]
+        assert [] == mock_reader.mock_calls
 
     def test_missing_topic_name_returns_400(self, handler: HandlerNamedQuery) -> None:
         """Test that missing topic_name path parameter returns 400."""
@@ -220,6 +232,20 @@ class TestHandlerNamedQueryValidation:
         assert 400 == response["statusCode"]
         body = json.loads(response["body"])
         assert "query_name" in body["errors"][0]["message"]
+
+    def test_null_query_name_is_rejected_before_reading(
+        self, handler: HandlerNamedQuery, mock_reader: MagicMock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Treat a null query name as missing rather than raising during normalization."""
+        with caplog.at_level(logging.WARNING, logger="src.handlers.handler_named_query"):
+            response = handler.handle_request(_make_event(query_name=None, body="invalid json"))
+
+        assert 400 == response["statusCode"]
+        assert "Missing path parameter 'query_name'." == json.loads(response["body"])["errors"][0]["message"]
+        assert ["Request rejected: path parameter 'query_name' is missing."] == [
+            record.getMessage() for record in caplog.records
+        ]
+        assert [] == mock_reader.mock_calls
 
     @pytest.mark.parametrize(
         "query_name",
@@ -262,9 +288,10 @@ class TestHandlerNamedQueryValidation:
 
         assert 400 == response["statusCode"]
 
-    def test_invalid_timestamp_start_returns_400(self, handler: HandlerNamedQuery) -> None:
-        """Test that noninteger timestamp_start returns 400."""
-        response = handler.handle_request(_make_event(body={"timestamp_start": "bad"}))
+    @pytest.mark.parametrize("field, value", [("timestamp_start", "bad"), ("timestamp_end", True)])
+    def test_invalid_timestamp_returns_400(self, handler: HandlerNamedQuery, field: str, value: Any) -> None:
+        """Reject noninteger timestamps, including booleans."""
+        response = handler.handle_request(_make_event(body={field: value}))
 
         assert 400 == response["statusCode"]
 
@@ -311,18 +338,75 @@ class TestHandlerNamedQueryValidation:
         assert response["statusCode"] in (400, 404)
         assert [expected_message] == [record.getMessage() for record in caplog.records]
 
+    @pytest.mark.parametrize(
+        "query_name, body, expected_message",
+        [
+            (
+                "runs_jobs_detail",
+                {"source_app": 123, "limit": 0},
+                "Field 'source_app' must be a string or null.",
+            ),
+            (
+                "runs_jobs_detail_aggregation",
+                {"timestamp_start": "bad", "cursor": None},
+                "Field 'timestamp_start' must be an integer.",
+            ),
+        ],
+    )
+    def test_window_and_filters_are_validated_before_pagination(
+        self,
+        handler: HandlerNamedQuery,
+        mock_reader: MagicMock,
+        caplog: pytest.LogCaptureFixture,
+        query_name: str,
+        body: dict[str, Any],
+        expected_message: str,
+    ) -> None:
+        """Validate shared fields before pagination for every query."""
+        with caplog.at_level(logging.WARNING, logger="src.handlers.handler_named_query"):
+            response = handler.handle_request(_make_event(query_name=query_name, body=body))
+
+        assert 400 == response["statusCode"]
+        assert expected_message == json.loads(response["body"])["errors"][0]["message"]
+        assert 1 == len(caplog.records)
+        assert [] == mock_reader.mock_calls
+
+
+class TestHandlerNamedQueryErrors:
     """Tests for error handling."""
 
-    def test_database_error_returns_500(self, handler: HandlerNamedQuery, mock_reader: MagicMock) -> None:
-        """Test that database RuntimeError returns 500."""
-        mock_reader.read_jobs_detail.side_effect = RuntimeError("Database query failed")
+    @pytest.mark.parametrize(
+        "query_name, reader_method",
+        [
+            ("runs_jobs_detail", "read_jobs_detail"),
+            ("runs_jobs_detail_aggregation", "read_aggregations"),
+            ("runs_jobs_detail_breakdowns", "read_breakdowns"),
+        ],
+    )
+    def test_database_error_is_sanitized_and_logged_once(
+        self,
+        handler: HandlerNamedQuery,
+        mock_reader: MagicMock,
+        caplog: pytest.LogCaptureFixture,
+        query_name: str,
+        reader_method: str,
+    ) -> None:
+        """Return one sanitized database error with the failing query's name."""
+        getattr(mock_reader, reader_method).side_effect = RuntimeError("private database detail")
 
-        response = handler.handle_request(_make_event())
+        with caplog.at_level(logging.ERROR, logger="src.handlers.handler_named_query"):
+            response = handler.handle_request(_make_event(query_name=query_name))
 
         assert 500 == response["statusCode"]
         body = json.loads(response["body"])
         assert False is body["success"]
         assert "database" == body["errors"][0]["type"]
+        assert "Named query failed." == body["errors"][0]["message"]
+        assert "private database detail" not in response["body"]
+        assert ["Named query failed."] == [record.getMessage() for record in caplog.records]
+        record = caplog.records[0]
+        assert query_name == record.query_name
+        assert "public.cps.za.runs" == json.loads(powertools_logger.registered_formatter.format(record))["topic"]
 
     def test_sql_configuration_failure_returns_sanitized_500(
         self,
@@ -365,32 +449,32 @@ class TestHandlerAggregationQuery:
             source_app=None,
             tenant_id=None,
         )
+        mock_reader.read_jobs_detail.assert_not_called()
         mock_reader.read_breakdowns.assert_not_called()
 
     @pytest.mark.parametrize(
-        "query_name, family",
-        [("runs_jobs_detail_aggregation", "aggregation"), ("runs_jobs_detail_breakdowns", "breakdown")],
+        "query_name",
+        ["runs_jobs_detail_aggregation", "runs_jobs_detail_breakdowns"],
     )
     def test_cursor_or_limit_in_body_returns_400(
-        self, handler: HandlerNamedQuery, query_name: str, family: str
+        self,
+        handler: HandlerNamedQuery,
+        mock_reader: MagicMock,
+        caplog: pytest.LogCaptureFixture,
+        query_name: str,
     ) -> None:
-        """Reject pagination fields with a family-specific error."""
-        response = handler.handle_request(_make_event(query_name=query_name, body={"cursor": 1, "limit": 10}))
+        """Reject pagination keys even when null, with one query-independent warning."""
+        with caplog.at_level(logging.WARNING, logger="src.handlers.handler_named_query"):
+            response = handler.handle_request(_make_event(query_name=query_name, body={"cursor": None, "limit": None}))
 
         assert 400 == response["statusCode"]
         body = json.loads(response["body"])
-        assert f"Field(s) cursor, limit are not supported for {family} queries." == body["errors"][0]["message"]
-
-    def test_database_error_returns_500(self, handler: HandlerNamedQuery, mock_reader: MagicMock) -> None:
-        """Test that a RuntimeError from `read_aggregations` returns 500."""
-        mock_reader.read_aggregations.side_effect = RuntimeError("boom")
-
-        response = handler.handle_request(_make_event(query_name="runs_jobs_detail_aggregation"))
-
-        assert 500 == response["statusCode"]
-        body = json.loads(response["body"])
-        assert "database" == body["errors"][0]["type"]
-        assert "Aggregation query failed." == body["errors"][0]["message"]
+        assert "Field(s) cursor, limit are not supported for this query." == body["errors"][0]["message"]
+        assert ["Request rejected: pagination fields are not supported for this query."] == [
+            record.getMessage() for record in caplog.records
+        ]
+        assert ["cursor", "limit"] == caplog.records[0].unsupported_fields
+        assert [] == mock_reader.mock_calls
 
 
 class TestHandlerBreakdownQuery:
@@ -416,146 +500,3 @@ class TestHandlerBreakdownQuery:
         )
         mock_reader.read_jobs_detail.assert_not_called()
         mock_reader.read_aggregations.assert_not_called()
-
-    def test_database_error_is_sanitized_and_logged_once(
-        self, handler: HandlerNamedQuery, mock_reader: MagicMock, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        mock_reader.read_breakdowns.side_effect = RuntimeError("private database detail")
-
-        with caplog.at_level(logging.ERROR, logger="src.handlers.handler_named_query"):
-            response = handler.handle_request(_make_event(query_name="runs_jobs_detail_breakdowns"))
-
-        assert 500 == response["statusCode"]
-        assert "database" == json.loads(response["body"])["errors"][0]["type"]
-        assert "Breakdown query failed." == json.loads(response["body"])["errors"][0]["message"]
-        assert "private database detail" not in response["body"]
-        assert 1 == len(caplog.records)
-        record = caplog.records[0]
-        assert "runs_jobs_detail_breakdowns" == record.query_name
-        assert "breakdown" == record.query_family
-        assert "public.cps.za.runs" == json.loads(powertools_logger.registered_formatter.format(record))["topic"]
-
-
-class TestValidateNonPaginatedEventBody:
-    """Tests for `HandlerNamedQuery._validate_non_paginated_event_body`."""
-
-    def test_returns_parsed_params_for_valid_body(self) -> None:
-        """Test that a valid body with only `timestamp_start`/`timestamp_end` parses correctly."""
-        result = HandlerNamedQuery._validate_non_paginated_event_body(
-            json.dumps({"timestamp_start": 1000, "timestamp_end": 2000}), "aggregation"
-        )
-
-        assert NonPaginatedQueryParams(1000, 2000) == result
-
-
-class TestValidateEventPathParams:
-    """Parametrized tests for `HandlerNamedQuery._validate_event_path_params`."""
-
-    @pytest.mark.parametrize(
-        "path_params, expected_status, expected_message_fragment",
-        [
-            pytest.param(
-                {"topic_name": "nonexistent.topic", "query_name": "runs_jobs_detail"},
-                404,
-                "nonexistent.topic",
-                id="unknown_topic",
-            ),
-            pytest.param(
-                {"topic_name": "public.cps.za.test", "query_name": "runs_jobs_detail"},
-                400,
-                "is not supported",
-                id="known_but_unsupported_topic",
-            ),
-            pytest.param({"topic_name": "public.cps.za.runs"}, 400, "query_name", id="missing_query_name"),
-        ],
-    )
-    def test_returns_error_response_for_invalid_params(
-        self,
-        handler: HandlerNamedQuery,
-        path_params: dict[str, Any],
-        expected_status: int,
-        expected_message_fragment: str,
-    ) -> None:
-        """Test that each invalid path parameter combination returns the expected error."""
-        topic_name = path_params.get("topic_name", "").lower()
-        query_name = path_params.get("query_name", "").lower()
-
-        error = handler._validate_event_path_params(topic_name, query_name)
-
-        assert error is not None
-        assert expected_status == error["statusCode"]
-        body = json.loads(error["body"])
-        assert expected_message_fragment in body["errors"][0]["message"]
-
-    @pytest.mark.parametrize(
-        "topic, query_name, expected_status",
-        [
-            ("", "runs_jobs_detail", 400),
-            ("nonexistent.topic", "runs_jobs_detail", 404),
-            ("public.cps.za.test", "runs_jobs_detail", 400),
-            ("public.cps.za.runs", "", 400),
-        ],
-    )
-    def test_invalid_path_bypasses_reading(
-        self, handler: HandlerNamedQuery, mock_reader: MagicMock, topic: str, query_name: str, expected_status: int
-    ) -> None:
-        response = handler.handle_request(_make_event(topic=topic, query_name=query_name))
-
-        assert expected_status == response["statusCode"]
-        mock_reader.read_jobs_detail.assert_not_called()
-
-    def test_returns_none_for_valid_params(self, handler: HandlerNamedQuery) -> None:
-        """Test that valid path parameters return None (no error)."""
-        topic_name = "public.cps.za.runs"
-        query_name = "runs_jobs_detail"
-
-        error = handler._validate_event_path_params(topic_name, query_name)
-
-        assert error is None
-
-
-class TestValidateJobsDetailEventBody:
-    """Parametrized tests for `HandlerNamedQuery._validate_jobs_detail_event_body`."""
-
-    @pytest.mark.parametrize(
-        "body, expected_status, expected_message_fragment",
-        [
-            pytest.param("not json", 400, "valid JSON", id="invalid_json"),
-            pytest.param("[1, 2, 3]", 400, "JSON object", id="non_dict_json"),
-            pytest.param(json.dumps({"timestamp_start": "bad"}), 400, "timestamp_start", id="invalid_timestamp_start"),
-            pytest.param(json.dumps({"timestamp_end": "bad"}), 400, "timestamp_end", id="invalid_timestamp_end"),
-            pytest.param(json.dumps({"cursor": "bad"}), 400, "cursor", id="invalid_cursor"),
-            pytest.param(json.dumps({"limit": 0}), 400, "limit", id="non_positive_limit"),
-            pytest.param(json.dumps({"limit": True}), 400, "limit", id="boolean_limit"),
-        ],
-    )
-    def test_returns_error_response_for_invalid_body(
-        self, body: str, expected_status: int, expected_message_fragment: str
-    ) -> None:
-        """Test that each invalid body returns the expected error."""
-        result = HandlerNamedQuery._validate_jobs_detail_event_body(body)
-
-        assert isinstance(result, dict)
-        assert expected_status == result["statusCode"]
-        parsed_body = json.loads(result["body"])
-        assert expected_message_fragment in parsed_body["errors"][0]["message"]
-
-    @pytest.mark.parametrize(
-        "body, expected_params",
-        [
-            pytest.param(None, JobsDetailQueryParams(None, None, None, 50), id="none_body_uses_defaults"),
-            pytest.param("{}", JobsDetailQueryParams(None, None, None, 50), id="empty_object_uses_defaults"),
-            pytest.param(
-                json.dumps({"timestamp_start": 1000, "timestamp_end": 2000, "cursor": 42, "limit": 25}),
-                JobsDetailQueryParams(1000, 2000, 42, 25),
-                id="full_body",
-            ),
-        ],
-    )
-    def test_returns_parsed_params_for_valid_body(
-        self, body: str | None, expected_params: JobsDetailQueryParams
-    ) -> None:
-        """Test that valid bodies are parsed into the expected `JobsDetailQueryParams`."""
-        result = HandlerNamedQuery._validate_jobs_detail_event_body(body)
-
-        assert expected_params == result

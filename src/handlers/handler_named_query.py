@@ -18,8 +18,9 @@
 
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from typing import Any, Literal
+from typing import Any
 
 from src.readers.reader_postgres import QueryConfigurationError, ReaderPostgres
 from src.utils.constants import POSTGRES_DEFAULT_LIMIT, SUPPORTED_STATS_TOPICS
@@ -33,43 +34,37 @@ from src.utils.utils import (
 
 logger = logging.getLogger(__name__)
 
-type NonPaginatedFamily = Literal["aggregation", "breakdown"]
-
 
 @dataclass(frozen=True)
-class JobsDetailQueryParams:
-    """Validated query parameters ready to pass to `read_jobs_detail`.
+class QueryParams:
+    """Validated parameters shared by named queries.
     Attributes:
         timestamp_start: Start of time window in epoch milliseconds, or `None` for the default.
         timestamp_end: End of time window in epoch milliseconds, or `None` for the default.
-        cursor: Last `internal_id` from previous page, or `None` for the first page.
-        limit: Maximum number of rows per page.
         source_app: Exact source application filter, or `None` for all applications.
         tenant_id: Exact raw tenant identifier filter, or `None` for all tenants.
+        cursor: Last `internal_id` from previous page; used only by paginated queries.
+        limit: Maximum number of rows per page; used only by paginated queries.
     """
 
     timestamp_start: int | None
     timestamp_end: int | None
-    cursor: int | None
-    limit: int
     source_app: str | None = None
     tenant_id: str | None = None
+    cursor: int | None = None
+    limit: int = POSTGRES_DEFAULT_LIMIT
 
 
 @dataclass(frozen=True)
-class NonPaginatedQueryParams:
-    """Validated window/filter parameters for aggregation and breakdown queries.
+class QueryRoute:
+    """Bind a named query to its executor and request capabilities.
     Attributes:
-        timestamp_start: Start of time window in epoch milliseconds.
-        timestamp_end: End of time window in epoch milliseconds.
-        source_app: Exact source application filter, or `None` for all applications.
-        tenant_id: Exact raw tenant identifier filter, or `None` for all tenants.
+        paginated: Whether the request accepts pagination fields.
+        execute: Executor accepting validated parameters.
     """
 
-    timestamp_start: int | None
-    timestamp_end: int | None
-    source_app: str | None = None
-    tenant_id: str | None = None
+    paginated: bool
+    execute: Callable[[QueryParams], dict[str, Any]]
 
 
 class HandlerNamedQuery:
@@ -80,12 +75,12 @@ class HandlerNamedQuery:
         topics: dict[str, dict[str, Any]],
         reader_postgres: ReaderPostgres,
     ) -> None:
-        self.topics = topics
-        self.reader_postgres = reader_postgres
-        self._query_routes = {
-            "runs_jobs_detail": self._handle_jobs_detail_query,
-            "runs_jobs_detail_aggregation": self._handle_aggregation_query,
-            "runs_jobs_detail_breakdowns": self._handle_breakdown_query,
+        self.topics: dict[str, dict[str, Any]] = topics
+        self.reader_postgres: ReaderPostgres = reader_postgres
+        self._query_routes: dict[str, QueryRoute] = {
+            "runs_jobs_detail": QueryRoute(paginated=True, execute=self._handle_jobs_detail_query),
+            "runs_jobs_detail_aggregation": QueryRoute(paginated=False, execute=self._handle_aggregation_query),
+            "runs_jobs_detail_breakdowns": QueryRoute(paginated=False, execute=self._handle_breakdown_query),
         }
 
     def handle_request(self, event: dict[str, Any]) -> dict[str, Any]:
@@ -100,103 +95,66 @@ class HandlerNamedQuery:
             return topic_error
 
         path_params = event.get("pathParameters") or {}
-        query_name = path_params.get("query_name", "").lower()
+        query_name = (path_params.get("query_name") or "").lower()
 
-        if error_response := self._validate_event_path_params(topic_name, query_name):
-            return error_response
+        route = self._resolve_route(topic_name, query_name)
+        if not isinstance(route, QueryRoute):
+            return route
 
-        route = self._query_routes.get(query_name)
-        if route is None:
-            logger.warning("Request rejected: query is not supported.", extra={"query_name": query_name})
-            return build_error_response(400, "validation", f"Query '{query_name}' is not supported.")
+        params = self._validate_event_body(event.get("body"), paginated=route.paginated)
+        if not isinstance(params, QueryParams):
+            return params
 
         try:
-            return route(event.get("body"), query_name)
+            return route.execute(params)
         except QueryConfigurationError:
             logger.exception("Internal configuration error.", extra={"query_name": query_name})
             return build_error_response(
                 500, "configuration", "Internal configuration error. Please contact the service owners."
             )
-
-    def _handle_jobs_detail_query(self, body: str | None, query_name: str) -> dict[str, Any]:
-        """Handle the paginated jobs-detail query.
-        Args:
-            body: The raw request body (JSON string) from the API Gateway event.
-            query_name: The lower-cased, already-validated `query_name` path parameter.
-        Returns:
-            API Gateway response dict.
-        """
-        body_params = self._validate_jobs_detail_event_body(body)
-        if not isinstance(body_params, JobsDetailQueryParams):
-            return body_params
-
-        try:
-            rows, pagination = self.reader_postgres.read_jobs_detail(
-                timestamp_start=body_params.timestamp_start,
-                timestamp_end=body_params.timestamp_end,
-                cursor=body_params.cursor,
-                limit=body_params.limit,
-                source_app=body_params.source_app,
-                tenant_id=body_params.tenant_id,
-            )
-        except QueryConfigurationError:
-            raise
         except RuntimeError:
-            logger.exception("Named query failed.", extra={"query_name": query_name, "query_family": "jobs_detail"})
+            logger.exception("Named query failed.", extra={"query_name": query_name})
             return build_error_response(500, "database", "Named query failed.")
 
+    def _handle_jobs_detail_query(self, params: QueryParams) -> dict[str, Any]:
+        """Read and format the paginated jobs-detail query."""
+        rows, pagination = self.reader_postgres.read_jobs_detail(
+            timestamp_start=params.timestamp_start,
+            timestamp_end=params.timestamp_end,
+            cursor=params.cursor,
+            limit=params.limit,
+            source_app=params.source_app,
+            tenant_id=params.tenant_id,
+        )
         return build_success_response(rows, pagination)
 
-    def _handle_aggregation_query(self, body: str | None, query_name: str) -> dict[str, Any]:
-        """Dispatch the aggregation route to the shared non-paginated handler."""
-        return self._handle_non_paginated_query(body, query_name, "aggregation")
-
-    def _handle_breakdown_query(self, body: str | None, query_name: str) -> dict[str, Any]:
-        """Dispatch the breakdown route to the shared non-paginated handler."""
-        return self._handle_non_paginated_query(body, query_name, "breakdown")
-
-    def _handle_non_paginated_query(
-        self, body: str | None, query_name: str, family: NonPaginatedFamily
-    ) -> dict[str, Any]:
-        """Handle a window-wide aggregation or breakdown query.
-        Args:
-            body: The raw request body (JSON string) from the API Gateway event.
-            query_name: The lower-cased, already-validated `query_name` path parameter.
-            family: The non-paginated response family.
-        Returns:
-            API Gateway response dict.
-        """
-        body_params = self._validate_non_paginated_event_body(body, family)
-        if not isinstance(body_params, NonPaginatedQueryParams):
-            return body_params
-
-        read, build_response = (
-            (self.reader_postgres.read_breakdowns, build_breakdowns_response)
-            if family == "breakdown"
-            else (self.reader_postgres.read_aggregations, build_aggregations_response)
+    def _handle_aggregation_query(self, params: QueryParams) -> dict[str, Any]:
+        """Read and format the window-wide aggregation query."""
+        result = self.reader_postgres.read_aggregations(
+            timestamp_start=params.timestamp_start,
+            timestamp_end=params.timestamp_end,
+            source_app=params.source_app,
+            tenant_id=params.tenant_id,
         )
-        try:
-            result = read(
-                timestamp_start=body_params.timestamp_start,
-                timestamp_end=body_params.timestamp_end,
-                source_app=body_params.source_app,
-                tenant_id=body_params.tenant_id,
-            )
-        except QueryConfigurationError:
-            raise
-        except RuntimeError:
-            logger.exception("Non-paginated query failed.", extra={"query_name": query_name, "query_family": family})
-            return build_error_response(500, "database", f"{family.capitalize()} query failed.")
+        return build_aggregations_response(asdict(result))
 
-        return build_response(asdict(result))
+    def _handle_breakdown_query(self, params: QueryParams) -> dict[str, Any]:
+        """Read and format the window-wide breakdown query."""
+        result = self.reader_postgres.read_breakdowns(
+            timestamp_start=params.timestamp_start,
+            timestamp_end=params.timestamp_end,
+            source_app=params.source_app,
+            tenant_id=params.tenant_id,
+        )
+        return build_breakdowns_response(asdict(result))
 
-    def _validate_event_path_params(self, topic_name: str, query_name: str) -> dict[str, Any] | None:
-        """Validate the `topic_name`/`query_name` path parameters.
+    def _resolve_route(self, topic_name: str, query_name: str) -> QueryRoute | dict[str, Any]:
+        """Validate the path parameters and resolve an explicitly exposed route.
         Args:
             topic_name: The lower-cased `topic_name` path parameter.
             query_name: The lower-cased `query_name` path parameter.
         Returns:
-            An `error_response` dict if validation fails, or `None` if valid.
+            The route, or an `error_response` dict if validation fails.
         """
         if topic_name not in self.topics:
             logger.warning("Request rejected: unknown topic.", extra={"known_topics": sorted(self.topics)})
@@ -210,7 +168,12 @@ class HandlerNamedQuery:
             logger.warning("Request rejected: path parameter 'query_name' is missing.")
             return build_error_response(400, "validation", "Missing path parameter 'query_name'.")
 
-        return None
+        route = self._query_routes.get(query_name)
+        if route is None:
+            logger.warning("Request rejected: query is not supported.", extra={"query_name": query_name})
+            return build_error_response(400, "validation", f"Query '{query_name}' is not supported.")
+
+        return route
 
     @staticmethod
     def _parse_json_object(body: str | None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -233,9 +196,9 @@ class HandlerNamedQuery:
         return parsed_body, None
 
     @staticmethod
-    def _validate_window_and_filters(parsed_body: dict[str, Any], int_fields: tuple[str, ...]) -> dict[str, Any] | None:
-        """Validate integer fields, timestamp order, and string filters shared by all named queries."""
-        for field_name in int_fields:
+    def _validate_window_and_filters(parsed_body: dict[str, Any]) -> dict[str, Any] | None:
+        """Validate timestamps, their order, and string filters shared by all named queries."""
+        for field_name in ("timestamp_start", "timestamp_end"):
             value = parsed_body.get(field_name)
             if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
                 logger.warning("Request rejected: field must be an integer.", extra={"field": field_name})
@@ -249,74 +212,60 @@ class HandlerNamedQuery:
         return HandlerNamedQuery._validate_filters(parsed_body)
 
     @staticmethod
-    def _validate_jobs_detail_event_body(body: str | None) -> JobsDetailQueryParams | dict[str, Any]:
-        """Parse and validate the request body.
+    def _validate_event_body(body: str | None, paginated: bool) -> QueryParams | dict[str, Any]:
+        """Parse and validate the request body once.
         Args:
             body: The raw request body (JSON string) from the API Gateway event, or `None`.
+            paginated: Whether the request accepts pagination fields.
         Returns:
-            The parsed_body `JobsDetailQueryParams`, or an `error_response` dict if validation fails.
+            Validated `QueryParams`, or an `error_response` dict if validation fails.
         """
         parsed_body, error_response = HandlerNamedQuery._parse_json_object(body)
         if parsed_body is None:
             return error_response or {}
 
-        if error_response := HandlerNamedQuery._validate_window_and_filters(
-            parsed_body, ("timestamp_start", "timestamp_end", "cursor")
-        ):
+        if error_response := HandlerNamedQuery._validate_window_and_filters(parsed_body):
             return error_response
 
-        limit: Any = parsed_body.get("limit", POSTGRES_DEFAULT_LIMIT)
-        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
-            logger.warning("Request rejected: field 'limit' is not a positive integer.")
-            return build_error_response(400, "validation", "Field 'limit' must be a positive integer.")
+        if error_response := HandlerNamedQuery._validate_pagination(parsed_body, paginated=paginated):
+            return error_response
 
-        return JobsDetailQueryParams(
+        return QueryParams(
             timestamp_start=parsed_body.get("timestamp_start"),
             timestamp_end=parsed_body.get("timestamp_end"),
-            cursor=parsed_body.get("cursor"),
-            limit=limit,
             source_app=parsed_body.get("source_app"),
             tenant_id=parsed_body.get("tenant_id"),
+            cursor=parsed_body.get("cursor"),
+            limit=parsed_body.get("limit", POSTGRES_DEFAULT_LIMIT),
         )
 
     @staticmethod
-    def _validate_non_paginated_event_body(
-        body: str | None, family: NonPaginatedFamily
-    ) -> NonPaginatedQueryParams | dict[str, Any]:
-        """Parse and validate the request body for a non-paginated named query.
-        Args:
-            body: The raw request body (JSON string) from the API Gateway event.
-            family: The discovered non-paginated query family.
-        Returns:
-            The parsed_body `NonPaginatedQueryParams`, or an `error_response` dict if validation fails.
-        """
-        parsed_body, error_response = HandlerNamedQuery._parse_json_object(body)
-        if parsed_body is None:
-            return error_response or {}
+    def _validate_pagination(parsed_body: dict[str, Any], paginated: bool) -> dict[str, Any] | None:
+        """Validate cursor and limit, or reject pagination keys when disabled."""
+        if not paginated:
+            unsupported_fields = [field_name for field_name in ("cursor", "limit") if field_name in parsed_body]
+            if unsupported_fields:
+                logger.warning(
+                    "Request rejected: pagination fields are not supported for this query.",
+                    extra={"unsupported_fields": unsupported_fields},
+                )
+                return build_error_response(
+                    400,
+                    "validation",
+                    f"Field(s) {', '.join(unsupported_fields)} are not supported for this query.",
+                )
+            return None
 
-        unsupported_fields = [field_name for field_name in ("cursor", "limit") if field_name in parsed_body]
-        if unsupported_fields:
-            logger.warning(
-                "Request rejected: pagination fields are not supported for this query family.",
-                extra={"unsupported_fields": unsupported_fields, "query_family": family},
-            )
-            return build_error_response(
-                400,
-                "validation",
-                f"Field(s) {', '.join(unsupported_fields)} are not supported for {family} queries.",
-            )
+        cursor = parsed_body.get("cursor")
+        if cursor is not None and (isinstance(cursor, bool) or not isinstance(cursor, int)):
+            logger.warning("Request rejected: field must be an integer.", extra={"field": "cursor"})
+            return build_error_response(400, "validation", "Field 'cursor' must be an integer.")
 
-        if error_response := HandlerNamedQuery._validate_window_and_filters(
-            parsed_body, ("timestamp_start", "timestamp_end")
-        ):
-            return error_response
-
-        return NonPaginatedQueryParams(
-            timestamp_start=parsed_body.get("timestamp_start"),
-            timestamp_end=parsed_body.get("timestamp_end"),
-            source_app=parsed_body.get("source_app"),
-            tenant_id=parsed_body.get("tenant_id"),
-        )
+        limit = parsed_body.get("limit", POSTGRES_DEFAULT_LIMIT)
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            logger.warning("Request rejected: field 'limit' is not a positive integer.")
+            return build_error_response(400, "validation", "Field 'limit' must be a positive integer.")
+        return None
 
     @staticmethod
     def _validate_filters(parsed_body: dict[str, Any]) -> dict[str, Any] | None:
