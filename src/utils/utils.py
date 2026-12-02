@@ -117,6 +117,25 @@ def build_breakdowns_response(breakdowns: dict[str, Any]) -> dict[str, Any]:
     return _build_result_response("breakdowns", breakdowns)
 
 
+def validate_timestamp_order(timestamp_start: int, timestamp_end: int) -> dict[str, Any] | None:
+    """Reject a resolved time window whose start exceeds its end.
+    Args:
+        timestamp_start: Resolved inclusive start bound in epoch milliseconds.
+        timestamp_end: Resolved inclusive end bound in epoch milliseconds.
+    Returns:
+        A 400 error response for reversed bounds, otherwise `None`.
+    """
+    if timestamp_start > timestamp_end:
+        logger.warning(
+            "Request rejected: timestamp_start exceeds timestamp_end.",
+            extra={"timestamp_start": timestamp_start, "timestamp_end": timestamp_end},
+        )
+        return build_error_response(
+            400, "validation", "Field 'timestamp_start' must be less than or equal to 'timestamp_end'."
+        )
+    return None
+
+
 def resolve_request_topic(event: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
     """Resolve the `topic_name` path parameter and bind it as a request scoped log key.
     Shared by every `/{...}/{topic_name}` handler so the rejection message, the status code and

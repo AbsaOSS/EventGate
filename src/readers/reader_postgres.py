@@ -148,7 +148,7 @@ class ReaderPostgres(PostgresBase):
         self._require_connection_config()
 
         limit = max(1, min(limit, POSTGRES_MAX_LIMIT))
-        ts_start, ts_end = self._resolve_window(timestamp_start, timestamp_end)
+        ts_start, ts_end = self.resolve_window(timestamp_start, timestamp_end)
 
         started_at = time.perf_counter()
         logger.debug(
@@ -200,7 +200,7 @@ class ReaderPostgres(PostgresBase):
         self._require_connection_config()
 
         limit = max(1, min(limit, POSTGRES_MAX_LIMIT))
-        ts_start, ts_end = self._resolve_window(timestamp_start, timestamp_end)
+        ts_start, ts_end = self.resolve_window(timestamp_start, timestamp_end)
 
         col_names, raw_rows = self._execute_read(
             lambda conn: self._run_jobs_detail_query(
@@ -290,8 +290,17 @@ class ReaderPostgres(PostgresBase):
             raise RuntimeError(f"{error_label}: {exc}") from exc
 
     @staticmethod
-    def _resolve_window(timestamp_start: int | None, timestamp_end: int | None) -> tuple[int, int]:
-        """Apply the default window (*now - 7 days* to *now*) to missing epoch-millisecond bounds."""
+    def resolve_window(timestamp_start: int | None, timestamp_end: int | None) -> tuple[int, int]:
+        """Apply the default window (*now - 7 days* to *now*) to missing epoch-millisecond bounds.
+        Args:
+            timestamp_start: Explicit start bound, or `None` for *now - 7 days*.
+            timestamp_end: Explicit end bound, or `None` for *now*.
+        Returns:
+            Concrete bounds, sampling the clock once only if a bound is missing.
+        """
+        if timestamp_start is not None and timestamp_end is not None:
+            return timestamp_start, timestamp_end
+
         now_ms = int(time.time() * 1000)
         ts_start = timestamp_start if timestamp_start is not None else (now_ms - POSTGRES_DEFAULT_WINDOW_MS)
         ts_end = timestamp_end if timestamp_end is not None else now_ms
@@ -318,7 +327,7 @@ class ReaderPostgres(PostgresBase):
         queries = self._queries
         self._require_connection_config()
 
-        ts_start, ts_end = self._resolve_window(timestamp_start, timestamp_end)
+        ts_start, ts_end = self.resolve_window(timestamp_start, timestamp_end)
 
         window_ms = ts_end - ts_start
         bucket = TIMELINE_BUCKET_HOUR if window_ms <= AGGREGATION_BUCKET_THRESHOLD_MS else TIMELINE_BUCKET_DAY
@@ -364,7 +373,7 @@ class ReaderPostgres(PostgresBase):
         """
         queries = self._queries
         self._require_connection_config()
-        ts_start, ts_end = self._resolve_window(timestamp_start, timestamp_end)
+        ts_start, ts_end = self.resolve_window(timestamp_start, timestamp_end)
         params = {"ts_start": ts_start, "ts_end": ts_end, "source_app": source_app, "tenant_id": tenant_id}
 
         columns, raw_rows = self._execute_read(

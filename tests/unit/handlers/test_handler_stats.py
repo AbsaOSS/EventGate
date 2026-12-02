@@ -16,12 +16,17 @@
 
 
 import json
+import logging
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from pytest_mock import MockerFixture
 
 from src.handlers.handler_stats import HandlerStats
+from src.utils.constants import POSTGRES_DEFAULT_WINDOW_MS
+
+NOW_MS = 2_000_000_000_000
 
 
 @pytest.fixture
@@ -39,8 +44,10 @@ def mock_reader() -> MagicMock:
 def handler(
     topics: dict[str, dict[str, Any]],
     mock_reader: MagicMock,
+    mocker: MockerFixture,
 ) -> HandlerStats:
     """Create HandlerStats with mocked dependencies."""
+    mocker.patch("src.readers.reader_postgres.time.time", return_value=NOW_MS / 1000)
     return HandlerStats(
         topics=topics,
         reader_postgres=mock_reader,
@@ -67,7 +74,7 @@ def _make_event(
 class TestHandlerStatsSuccess:
     """Tests for successful stats queries."""
 
-    def test_returns_200_with_data(self, handler: HandlerStats) -> None:
+    def test_returns_200_with_data(self, handler: HandlerStats, mock_reader: MagicMock) -> None:
         """Test successful query returns 200 with data and pagination."""
         response = handler.handle_request(_make_event())
 
@@ -78,6 +85,11 @@ class TestHandlerStatsSuccess:
         assert "pagination" in body
         assert 1 == len(body["data"])
         assert "ev1" == body["data"][0]["event_id"]
+        params = mock_reader.read_stats.call_args.kwargs
+        assert (NOW_MS - POSTGRES_DEFAULT_WINDOW_MS, NOW_MS) == (
+            params["timestamp_start"],
+            params["timestamp_end"],
+        )
 
     def test_passes_timestamps_to_reader(self, handler: HandlerStats, mock_reader: MagicMock) -> None:
         """Test that timestamp fields from body are forwarded to reader."""
@@ -99,9 +111,74 @@ class TestHandlerStatsSuccess:
         call_kwargs = mock_reader.read_stats.call_args.kwargs
         assert 42 == call_kwargs["cursor"]
 
+    @pytest.mark.parametrize(
+        "body, expected_window",
+        [
+            (
+                {"timestamp_start": None, "timestamp_end": None},
+                (NOW_MS - POSTGRES_DEFAULT_WINDOW_MS, NOW_MS),
+            ),
+            (
+                {"timestamp_end": NOW_MS - POSTGRES_DEFAULT_WINDOW_MS},
+                (NOW_MS - POSTGRES_DEFAULT_WINDOW_MS, NOW_MS - POSTGRES_DEFAULT_WINDOW_MS),
+            ),
+            ({"timestamp_start": 0, "timestamp_end": 0}, (0, 0)),
+        ],
+    )
+    def test_resolved_window_is_forwarded(
+        self,
+        handler: HandlerStats,
+        mock_reader: MagicMock,
+        body: dict[str, int | None],
+        expected_window: tuple[int, int],
+    ) -> None:
+        """Forward accepted resolved bounds, including equality, null defaults, and zero."""
+        response = handler.handle_request(_make_event(body=body))
+
+        assert 200 == response["statusCode"]
+        params = mock_reader.read_stats.call_args.kwargs
+        assert expected_window == (params["timestamp_start"], params["timestamp_end"])
+
 
 class TestHandlerStatsValidation:
     """Tests for request validation."""
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"timestamp_start": 2000, "timestamp_end": 1000},
+            {"timestamp_end": NOW_MS - POSTGRES_DEFAULT_WINDOW_MS - 1},
+            {"timestamp_start": NOW_MS + 1},
+        ],
+    )
+    def test_reversed_window_is_rejected_before_reading(
+        self,
+        handler: HandlerStats,
+        mock_reader: MagicMock,
+        caplog: pytest.LogCaptureFixture,
+        body: dict[str, int],
+    ) -> None:
+        """Reject reversed explicit or defaulted bounds with one warning and no reader call."""
+        with caplog.at_level(logging.WARNING, logger="src.utils.utils"):
+            response = handler.handle_request(_make_event(body=body))
+
+        assert 400 == response["statusCode"]
+        assert {
+            "success": False,
+            "statusCode": 400,
+            "errors": [
+                {
+                    "type": "validation",
+                    "message": "Field 'timestamp_start' must be less than or equal to 'timestamp_end'.",
+                }
+            ],
+        } == json.loads(response["body"])
+        assert [] == mock_reader.mock_calls
+        assert ["Request rejected: timestamp_start exceeds timestamp_end."] == [
+            record.getMessage() for record in caplog.records
+        ]
+        assert body.get("timestamp_start", NOW_MS - POSTGRES_DEFAULT_WINDOW_MS) == caplog.records[0].timestamp_start
+        assert body.get("timestamp_end", NOW_MS) == caplog.records[0].timestamp_end
 
     def test_unknown_topic_returns_404(self, handler: HandlerStats) -> None:
         """Test that unknown topic returns 404."""

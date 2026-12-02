@@ -24,7 +24,12 @@ from typing import Any
 from src.readers.reader_postgres import ReaderPostgres
 from src.utils.constants import POSTGRES_DEFAULT_LIMIT, SUPPORTED_STATS_TOPICS
 from src.utils.observability import append_request_context
-from src.utils.utils import build_error_response, build_success_response, resolve_request_topic
+from src.utils.utils import (
+    build_error_response,
+    build_success_response,
+    resolve_request_topic,
+    validate_timestamp_order,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +108,10 @@ class HandlerStats:
         if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
             self._log_field_rejected("limit")
             return build_error_response(400, "validation", "Field 'limit' must be a positive integer.")
+
+        timestamp_start, timestamp_end = ReaderPostgres.resolve_window(timestamp_start, timestamp_end)
+        if error_response := validate_timestamp_order(timestamp_start, timestamp_end):
+            return error_response
 
         # Execute query
         started_at = time.perf_counter()

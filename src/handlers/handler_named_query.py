@@ -30,6 +30,7 @@ from src.utils.utils import (
     build_error_response,
     build_success_response,
     resolve_request_topic,
+    validate_timestamp_order,
 )
 
 logger = logging.getLogger(__name__)
@@ -47,8 +48,8 @@ class QueryParams:
         limit: Maximum number of rows per page; used only by paginated queries.
     """
 
-    timestamp_start: int | None
-    timestamp_end: int | None
+    timestamp_start: int
+    timestamp_end: int
     source_app: str | None = None
     tenant_id: str | None = None
     cursor: int | None = None
@@ -224,15 +225,18 @@ class HandlerNamedQuery:
             )
 
     @staticmethod
-    def _validate_window_and_filters(parsed_body: dict[str, Any]) -> None:
-        """Validate timestamps, their order, and string filters shared by all named queries."""
+    def _validate_window_and_filters(parsed_body: dict[str, Any]) -> tuple[int, int]:
+        """Resolve and validate the time window and string filters shared by all named queries."""
         for field_name in ("timestamp_start", "timestamp_end"):
             HandlerNamedQuery._validate_optional_int(parsed_body, field_name)
 
-        HandlerNamedQuery._validate_timestamp_order(
+        timestamp_start, timestamp_end = ReaderPostgres.resolve_window(
             parsed_body.get("timestamp_start"), parsed_body.get("timestamp_end")
         )
+        if error_response := validate_timestamp_order(timestamp_start, timestamp_end):
+            raise RequestValidationError(error_response)
         HandlerNamedQuery._validate_filters(parsed_body)
+        return timestamp_start, timestamp_end
 
     @staticmethod
     def _validate_event_body(body: str | None, paginated: bool) -> QueryParams:
@@ -246,12 +250,12 @@ class HandlerNamedQuery:
             RequestValidationError: If the body is invalid; carries the `error_response` dict.
         """
         parsed_body = HandlerNamedQuery._parse_json_object(body)
-        HandlerNamedQuery._validate_window_and_filters(parsed_body)
+        timestamp_start, timestamp_end = HandlerNamedQuery._validate_window_and_filters(parsed_body)
         HandlerNamedQuery._validate_pagination(parsed_body, paginated=paginated)
 
         return QueryParams(
-            timestamp_start=parsed_body.get("timestamp_start"),
-            timestamp_end=parsed_body.get("timestamp_end"),
+            timestamp_start=timestamp_start,
+            timestamp_end=timestamp_end,
             source_app=parsed_body.get("source_app"),
             tenant_id=parsed_body.get("tenant_id"),
             cursor=parsed_body.get("cursor"),
@@ -299,17 +303,3 @@ class HandlerNamedQuery:
                 raise RequestValidationError(
                     build_error_response(400, "validation", f"Field '{field_name}' must be a string or null.")
                 )
-
-    @staticmethod
-    def _validate_timestamp_order(timestamp_start: int | None, timestamp_end: int | None) -> None:
-        """Reject reversed windows when both timestamp bounds are supplied."""
-        if timestamp_start is not None and timestamp_end is not None and timestamp_start > timestamp_end:
-            logger.warning(
-                "Request rejected: timestamp_start exceeds timestamp_end.",
-                extra={"timestamp_start": timestamp_start, "timestamp_end": timestamp_end},
-            )
-            raise RequestValidationError(
-                build_error_response(
-                    400, "validation", "Field 'timestamp_start' must be less than or equal to 'timestamp_end'."
-                )
-            )
