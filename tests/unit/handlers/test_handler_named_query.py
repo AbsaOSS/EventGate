@@ -295,9 +295,16 @@ class TestHandlerNamedQueryValidation:
 
         assert 400 == response["statusCode"]
 
-    def test_invalid_cursor_returns_400(self, handler: HandlerNamedQuery) -> None:
-        """Test that noninteger cursor returns 400."""
-        response = handler.handle_request(_make_event(body={"cursor": "bad"}))
+    @pytest.mark.parametrize("body", [{"cursor": "bad"}, {"cursor": True}])
+    def test_invalid_cursor_returns_400(self, handler: HandlerNamedQuery, body: dict[str, Any]) -> None:
+        """Test that noninteger and boolean cursors return 400."""
+        response = handler.handle_request(_make_event(body=body))
+
+        assert 400 == response["statusCode"]
+
+    def test_null_limit_returns_400(self, handler: HandlerNamedQuery) -> None:
+        """Test that an explicit null limit is rejected instead of defaulted."""
+        response = handler.handle_request(_make_event(body={"limit": None}))
 
         assert 400 == response["statusCode"]
 

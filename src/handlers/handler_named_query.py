@@ -67,6 +67,14 @@ class QueryRoute:
     execute: Callable[[QueryParams], dict[str, Any]]
 
 
+class RequestValidationError(Exception):
+    """Reject a request with a prebuilt error response."""
+
+    def __init__(self, error_response: dict[str, Any]) -> None:
+        super().__init__("Request validation failed.")
+        self.error_response = error_response
+
+
 class HandlerNamedQuery:
     """Handle predefined named queries for a specific topic."""
 
@@ -101,9 +109,10 @@ class HandlerNamedQuery:
         if not isinstance(route, QueryRoute):
             return route
 
-        params = self._validate_event_body(event.get("body"), paginated=route.paginated)
-        if not isinstance(params, QueryParams):
-            return params
+        try:
+            params = self._validate_event_body(event.get("body"), paginated=route.paginated)
+        except RequestValidationError as exc:
+            return exc.error_response
 
         try:
             return route.execute(params)
@@ -176,59 +185,69 @@ class HandlerNamedQuery:
         return route
 
     @staticmethod
-    def _parse_json_object(body: str | None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    def _parse_json_object(body: str | None) -> dict[str, Any]:
         """Parse the request body as a JSON object.
         Args:
             body: The raw request body (JSON string) from the API Gateway event, or `None`.
         Returns:
-            Tuple of (parsed_body, error_response); exactly one of them is `None`.
+            The parsed JSON object.
+        Raises:
+            RequestValidationError: If the body is not valid JSON or not a JSON object.
         """
         try:
             parsed_body = json.loads(body or "{}")
-        except (json.JSONDecodeError, TypeError):
+        except (json.JSONDecodeError, TypeError) as exc:
             logger.warning("Request rejected: request body is not valid JSON.")
-            return None, build_error_response(400, "validation", "Request body must be valid JSON.")
+            raise RequestValidationError(
+                build_error_response(400, "validation", "Request body must be valid JSON.")
+            ) from exc
 
         if not isinstance(parsed_body, dict):
             logger.warning("Request rejected: request body is not a JSON object.")
-            return None, build_error_response(400, "validation", "Request body must be a JSON object.")
+            raise RequestValidationError(build_error_response(400, "validation", "Request body must be a JSON object."))
 
-        return parsed_body, None
+        return parsed_body
 
     @staticmethod
-    def _validate_window_and_filters(parsed_body: dict[str, Any]) -> dict[str, Any] | None:
+    def _is_int(value: Any) -> bool:
+        """Return whether `value` is an integer, excluding booleans."""
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    @staticmethod
+    def _validate_optional_int(parsed_body: dict[str, Any], field_name: str) -> None:
+        """Reject a present, non-null field that is not an integer."""
+        value = parsed_body.get(field_name)
+        if value is not None and not HandlerNamedQuery._is_int(value):
+            logger.warning("Request rejected: field must be an integer.", extra={"field": field_name})
+            raise RequestValidationError(
+                build_error_response(400, "validation", f"Field '{field_name}' must be an integer.")
+            )
+
+    @staticmethod
+    def _validate_window_and_filters(parsed_body: dict[str, Any]) -> None:
         """Validate timestamps, their order, and string filters shared by all named queries."""
         for field_name in ("timestamp_start", "timestamp_end"):
-            value = parsed_body.get(field_name)
-            if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
-                logger.warning("Request rejected: field must be an integer.", extra={"field": field_name})
-                return build_error_response(400, "validation", f"Field '{field_name}' must be an integer.")
+            HandlerNamedQuery._validate_optional_int(parsed_body, field_name)
 
-        if error_response := HandlerNamedQuery._validate_timestamp_order(
+        HandlerNamedQuery._validate_timestamp_order(
             parsed_body.get("timestamp_start"), parsed_body.get("timestamp_end")
-        ):
-            return error_response
-
-        return HandlerNamedQuery._validate_filters(parsed_body)
+        )
+        HandlerNamedQuery._validate_filters(parsed_body)
 
     @staticmethod
-    def _validate_event_body(body: str | None, paginated: bool) -> QueryParams | dict[str, Any]:
+    def _validate_event_body(body: str | None, paginated: bool) -> QueryParams:
         """Parse and validate the request body once.
         Args:
             body: The raw request body (JSON string) from the API Gateway event, or `None`.
             paginated: Whether the request accepts pagination fields.
         Returns:
-            Validated `QueryParams`, or an `error_response` dict if validation fails.
+            Validated `QueryParams`.
+        Raises:
+            RequestValidationError: If the body is invalid; carries the `error_response` dict.
         """
-        parsed_body, error_response = HandlerNamedQuery._parse_json_object(body)
-        if parsed_body is None:
-            return error_response or {}
-
-        if error_response := HandlerNamedQuery._validate_window_and_filters(parsed_body):
-            return error_response
-
-        if error_response := HandlerNamedQuery._validate_pagination(parsed_body, paginated=paginated):
-            return error_response
+        parsed_body = HandlerNamedQuery._parse_json_object(body)
+        HandlerNamedQuery._validate_window_and_filters(parsed_body)
+        HandlerNamedQuery._validate_pagination(parsed_body, paginated=paginated)
 
         return QueryParams(
             timestamp_start=parsed_body.get("timestamp_start"),
@@ -240,7 +259,7 @@ class HandlerNamedQuery:
         )
 
     @staticmethod
-    def _validate_pagination(parsed_body: dict[str, Any], paginated: bool) -> dict[str, Any] | None:
+    def _validate_pagination(parsed_body: dict[str, Any], paginated: bool) -> None:
         """Validate cursor and limit, or reject pagination keys when disabled."""
         if not paginated:
             unsupported_fields = [field_name for field_name in ("cursor", "limit") if field_name in parsed_body]
@@ -249,26 +268,26 @@ class HandlerNamedQuery:
                     "Request rejected: pagination fields are not supported for this query.",
                     extra={"unsupported_fields": unsupported_fields},
                 )
-                return build_error_response(
-                    400,
-                    "validation",
-                    f"Field(s) {', '.join(unsupported_fields)} are not supported for this query.",
+                raise RequestValidationError(
+                    build_error_response(
+                        400,
+                        "validation",
+                        f"Field(s) {', '.join(unsupported_fields)} are not supported for this query.",
+                    )
                 )
-            return None
+            return
 
-        cursor = parsed_body.get("cursor")
-        if cursor is not None and (isinstance(cursor, bool) or not isinstance(cursor, int)):
-            logger.warning("Request rejected: field must be an integer.", extra={"field": "cursor"})
-            return build_error_response(400, "validation", "Field 'cursor' must be an integer.")
+        HandlerNamedQuery._validate_optional_int(parsed_body, "cursor")
 
         limit = parsed_body.get("limit", POSTGRES_DEFAULT_LIMIT)
-        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        if not HandlerNamedQuery._is_int(limit) or limit < 1:
             logger.warning("Request rejected: field 'limit' is not a positive integer.")
-            return build_error_response(400, "validation", "Field 'limit' must be a positive integer.")
-        return None
+            raise RequestValidationError(
+                build_error_response(400, "validation", "Field 'limit' must be a positive integer.")
+            )
 
     @staticmethod
-    def _validate_filters(parsed_body: dict[str, Any]) -> dict[str, Any] | None:
+    def _validate_filters(parsed_body: dict[str, Any]) -> None:
         """Reject non-string, non-null named-query filters."""
         for field_name in ("source_app", "tenant_id"):
             value = parsed_body.get(field_name)
@@ -277,18 +296,20 @@ class HandlerNamedQuery:
                     "Request rejected: query filter must be a string or null.",
                     extra={"field": field_name},
                 )
-                return build_error_response(400, "validation", f"Field '{field_name}' must be a string or null.")
-        return None
+                raise RequestValidationError(
+                    build_error_response(400, "validation", f"Field '{field_name}' must be a string or null.")
+                )
 
     @staticmethod
-    def _validate_timestamp_order(timestamp_start: int | None, timestamp_end: int | None) -> dict[str, Any] | None:
+    def _validate_timestamp_order(timestamp_start: int | None, timestamp_end: int | None) -> None:
         """Reject reversed windows when both timestamp bounds are supplied."""
         if timestamp_start is not None and timestamp_end is not None and timestamp_start > timestamp_end:
             logger.warning(
                 "Request rejected: timestamp_start exceeds timestamp_end.",
                 extra={"timestamp_start": timestamp_start, "timestamp_end": timestamp_end},
             )
-            return build_error_response(
-                400, "validation", "Field 'timestamp_start' must be less than or equal to 'timestamp_end'."
+            raise RequestValidationError(
+                build_error_response(
+                    400, "validation", "Field 'timestamp_start' must be less than or equal to 'timestamp_end'."
+                )
             )
-        return None
