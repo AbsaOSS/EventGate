@@ -25,7 +25,8 @@ import pytest
 from pytest_mock import MockerFixture
 
 from src.handlers.handler_named_query import HandlerNamedQuery
-from src.readers.reader_postgres import ReaderPostgres
+from src.readers.aggregation_models import AggregationsWindow, RunsJobsBreakdowns, SourceBreakdown, TenantBreakdown
+from src.readers.reader_postgres import QueryConfigurationError, ReaderPostgres
 import src.utils.postgres_base as pb
 
 _DETAIL_DESCRIPTION = [
@@ -68,7 +69,7 @@ def reader(monkeypatch: pytest.MonkeyPatch) -> ReaderPostgres:
     return ReaderPostgres()
 
 
-def test_query_discovery_is_lazy_cached_and_independent_of_database(mocker: MockerFixture) -> None:
+def test_sql_loading_is_lazy_cached_and_independent_of_database(mocker: MockerFixture) -> None:
     load = mocker.spy(aiosql, "from_path")
     config = mocker.patch.object(ReaderPostgres, "_require_connection_config")
     connection = mocker.patch.object(ReaderPostgres, "_get_connection")
@@ -78,30 +79,12 @@ def test_query_discovery_is_lazy_cached_and_independent_of_database(mocker: Mock
     HandlerNamedQuery({}, reader)
     load.assert_not_called()
 
-    assert "jobs_detail" == reader.get_query_family("runs_jobs_detail")
-    assert "aggregation" == reader.get_query_family("runs_jobs_detail_aggregation")
-    assert 3 == load.call_count
+    queries = reader._queries
+    assert queries is reader._queries
+    load.assert_called_once()
     config.assert_not_called()
     connection.assert_not_called()
     aws_session.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    "method, query_name",
-    [
-        ("read_named_query", "runs_jobs_detail_aggregation"),
-        ("read_aggregations", "runs_jobs_detail"),
-    ],
-)
-def test_reader_rejects_private_or_wrong_family_queries_before_config(
-    reader: ReaderPostgres, mocker: MockerFixture, method: str, query_name: str
-) -> None:
-    config = mocker.patch.object(reader, "_require_connection_config")
-
-    with pytest.raises(RuntimeError, match="Unknown"):
-        getattr(reader, method)(query_name)
-
-    config.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -109,12 +92,8 @@ def test_reader_rejects_private_or_wrong_family_queries_before_config(
     [
         pytest.param({}, id="missing_sql_files"),
         pytest.param(
-            {
-                "stats.sql": "-- name: get_stats()\nSELECT 1;",
-                "jobs_detail_queries.sql": "-- name: detail()\nSELECT 1;",
-                "aggregation_queries.sql": "",
-            },
-            id="incomplete_group",
+            {"runs.sql": "-- name: runs_jobs_detail()\nSELECT 1;"},
+            id="missing_required_statement",
         ),
     ],
 )
@@ -123,11 +102,11 @@ def test_sql_configuration_failure_raises_before_database_access(
 ) -> None:
     for filename, sql in files.items():
         (tmp_path / filename).write_text(sql, encoding="utf-8")
-    mocker.patch("src.readers.query_catalog._SQL_DIR", tmp_path)
+    mocker.patch("src.readers.reader_postgres._SQL_DIR", tmp_path)
     config = mocker.patch.object(reader, "_require_connection_config")
 
-    with pytest.raises(RuntimeError, match="SQL query configuration error"):
-        reader.get_query_family("detail")
+    with pytest.raises(QueryConfigurationError, match="SQL query configuration error"):
+        reader.read_jobs_detail(0, 1000)
 
     config.assert_not_called()
 
@@ -260,11 +239,11 @@ class TestFormatRunsJobsDetailRow:
         assert "2024-01-01 02:00:00" == result["end_time"]
 
 
-class TestReadNamedQuery:
-    """Tests for read_named_query execution."""
+class TestReadJobsDetail:
+    """Tests for read_jobs_detail execution."""
 
     def test_returns_rows_and_pagination(self, reader: ReaderPostgres, pg_secret: dict[str, Any]) -> None:
-        """Test that read_named_query returns shaped rows and pagination."""
+        """Test that read_jobs_detail returns shaped rows and pagination."""
         rows = [
             ("ev1", "r", "T", "a", "1", "t", 0, 0, 2, "ZA", "c", "killed", 0, 0, None, None),
             ("ev2", "r", "T", "a", "1", "t", 0, 0, 1, "ZA", "c", "succeeded", 0, 0, None, None),
@@ -280,7 +259,7 @@ class TestReadNamedQuery:
             mock_session.return_value.client.return_value = mock_client
             mock_pg.connect.return_value = mock_conn
 
-            result_rows, pagination = reader.read_named_query(query_name="runs_jobs_detail", limit=50)
+            result_rows, pagination = reader.read_jobs_detail(timestamp_start=0, timestamp_end=1000, limit=50)
             executed_params = mock_conn.cursor.return_value.__enter__.return_value.execute.call_args[0][1]
 
         assert 2 == len(result_rows)
@@ -288,12 +267,13 @@ class TestReadNamedQuery:
         assert False is pagination["has_more"]
         assert executed_params["source_app"] is None
         assert executed_params["tenant_id"] is None
+        assert (0, 1000) == (executed_params["ts_start"], executed_params["ts_end"])
 
-    @pytest.mark.parametrize("cursor", [None, 100])
-    def test_filters_reach_both_query_variants(
+    @pytest.mark.parametrize("cursor", [None, 0])
+    def test_optional_cursor_and_filters_reach_shared_query(
         self, reader: ReaderPostgres, pg_secret: dict[str, Any], cursor: int | None
     ) -> None:
-        """Pass filters to the SQL variant selected by the keyset cursor."""
+        """Pass filters and nullable or zero cursors to the same SQL statement."""
         mock_conn = _make_mock_connection(_DETAIL_DESCRIPTION, [])
 
         with (
@@ -305,28 +285,15 @@ class TestReadNamedQuery:
             mock_session.return_value.client.return_value = mock_client
             mock_pg.connect.return_value = mock_conn
 
-            reader.read_named_query(
-                query_name="runs_jobs_detail", cursor=cursor, limit=10, source_app="MixedApp", tenant_id="MixedTenant"
-            )
+            reader.read_jobs_detail(0, 1000, cursor=cursor, limit=10, source_app="MixedApp", tenant_id="MixedTenant")
 
             executed_sql = mock_conn.cursor.return_value.__enter__.return_value.execute.call_args[0][0]
             executed_params = mock_conn.cursor.return_value.__enter__.return_value.execute.call_args[0][1]
 
-        assert (cursor is not None) == ("j.internal_id <" in executed_sql)
-        assert cursor == executed_params.get("cursor_id")
+        assert reader._queries.jobs_detail == executed_sql
+        assert cursor == executed_params["cursor_id"]
         assert "MixedApp" == executed_params["source_app"]
         assert "MixedTenant" == executed_params["tenant_id"]
-
-    def test_unknown_query_name_raises_runtime_error(self, reader: ReaderPostgres, pg_secret: dict[str, Any]) -> None:
-        """Test that an unknown query_name raises RuntimeError."""
-        with (
-            patch("boto3.Session") as mock_session,
-            pytest.raises(RuntimeError, match="Unknown named query"),
-        ):
-            mock_client = MagicMock()
-            mock_client.get_secret_value.return_value = {"SecretString": json.dumps(pg_secret)}
-            mock_session.return_value.client.return_value = mock_client
-            reader.read_named_query(query_name="does_not_exist")
 
 
 class TestReadAggregations:
@@ -375,10 +342,10 @@ class TestReadAggregations:
         assert 1 == aggregations.timeline.entries[0].skipped
 
     @pytest.mark.parametrize(
-        "window_ms, expected_bucket, expected_fragment",
+        "window_ms, expected_bucket",
         [
-            pytest.param(24 * 60 * 60 * 1000, "hour", "date_trunc('hour'", id="7_day_or_less_is_hourly"),
-            pytest.param(30 * 24 * 60 * 60 * 1000, "day", "date_trunc('day'", id="over_7_days_is_daily"),
+            pytest.param(7 * 24 * 60 * 60 * 1000, "hour", id="7_days_is_hourly"),
+            pytest.param(7 * 24 * 60 * 60 * 1000 + 1, "day", id="over_7_days_is_daily"),
         ],
     )
     def test_window_length_selects_timeline_bucket(
@@ -387,9 +354,8 @@ class TestReadAggregations:
         pg_secret: dict[str, Any],
         window_ms: int,
         expected_bucket: str,
-        expected_fragment: str,
     ) -> None:
-        """Test that the window length picks the hourly vs. daily timeline SQL variant."""
+        """Test that the window length selects the bound timeline granularity."""
         mock_conn = _make_mock_multi_query_connection(
             [
                 (
@@ -419,7 +385,6 @@ class TestReadAggregations:
             mock_pg.connect.return_value = mock_conn
 
             aggregations = reader.read_aggregations(
-                query_name="runs_jobs_detail_aggregation",
                 timestamp_start=0,
                 timestamp_end=window_ms,
                 source_app="MixedApp",
@@ -427,24 +392,73 @@ class TestReadAggregations:
             )
 
             execute_calls = mock_conn.cursor.return_value.__enter__.return_value.execute.call_args_list
-            executed_sql = execute_calls[2][0][0]
 
         assert expected_bucket == aggregations.timeline.bucket
-        assert expected_fragment in executed_sql
+        assert expected_bucket == execute_calls[2].args[1]["bucket"]
         for call in execute_calls[1:]:
             assert "MixedApp" == call.args[1]["source_app"]
             assert "MixedTenant" == call.args[1]["tenant_id"]
 
-    def test_unknown_query_name_raises_runtime_error(self, reader: ReaderPostgres, pg_secret: dict[str, Any]) -> None:
-        """Test that an unknown aggregation query_name raises RuntimeError."""
-        with (
-            patch("boto3.Session") as mock_session,
-            pytest.raises(RuntimeError, match="Unknown aggregation query"),
-        ):
-            mock_client = MagicMock()
-            mock_client.get_secret_value.return_value = {"SecretString": json.dumps(pg_secret)}
-            mock_session.return_value.client.return_value = mock_client
-            reader.read_aggregations(query_name="does_not_exist")
+    def test_timeline_error_rolls_back_the_shared_transaction(
+        self, reader: ReaderPostgres, mocker: MockerFixture
+    ) -> None:
+        connection = _make_mock_connection([("total_runs",)], [])
+        db_cursor = connection.cursor.return_value.__enter__.return_value
+        db_cursor.fetchone.return_value = (1,)
+        db_cursor.execute.side_effect = [None, None, pb.PsycopgError("timeline failed")]
+        mocker.patch.object(reader, "_require_connection_config")
+        mocker.patch.object(reader, "_get_connection", return_value=connection)
+
+        with pytest.raises(RuntimeError, match="Database aggregation query error: timeline failed"):
+            reader.read_aggregations(0, 1000)
+
+        connection.rollback.assert_called_once_with()
+
+
+class TestReadBreakdowns:
+    """Execute singleton distributions through the existing read-only query path."""
+
+    def test_partitions_rows_and_forwards_window_and_filters(
+        self, reader: ReaderPostgres, mocker: MockerFixture
+    ) -> None:
+        columns = ["is_source", "identifier", "total", "succeeded", "failed", "killed", "skipped"]
+        connection = _make_mock_connection(
+            [(column,) for column in columns],
+            [(0, "Tenant", 4, 1, 2, 1, 0), (1, "App", 4, 1, 2, 1, 0)],
+        )
+        mocker.patch.object(reader, "_require_connection_config")
+        mocker.patch.object(reader, "_get_connection", return_value=connection)
+
+        result = reader.read_breakdowns(0, 1000, "App", "Tenant")
+
+        assert (
+            RunsJobsBreakdowns(
+                window=AggregationsWindow(0, 1000),
+                by_tenant=[TenantBreakdown("Tenant", 4, 1, 2, 1, 0)],
+                by_source=[SourceBreakdown("App", 4, 1, 2, 1, 0)],
+            )
+            == result
+        )
+        db_cursor = connection.cursor.return_value.__enter__.return_value
+        db_cursor.execute.assert_called_once_with(
+            reader._queries.breakdowns,
+            {"ts_start": 0, "ts_end": 1000, "source_app": "App", "tenant_id": "Tenant"},
+        )
+        connection.rollback.assert_called_once_with()
+
+    def test_query_error_is_preserved_when_rollback_fails(self, reader: ReaderPostgres, mocker: MockerFixture) -> None:
+        connection = _make_mock_connection([], [])
+        connection.cursor.return_value.__enter__.return_value.execute.side_effect = pb.PsycopgError("query failed")
+        connection.rollback.side_effect = pb.PsycopgError("rollback failed")
+        reader._connection = connection
+        mocker.patch.object(reader, "_require_connection_config")
+        mocker.patch.object(reader, "_get_connection", return_value=connection)
+
+        with pytest.raises(RuntimeError, match="Database breakdown query error: query failed"):
+            reader.read_breakdowns(0, 1000)
+
+        connection.rollback.assert_called_once_with()
+        assert reader._connection is None
 
 
 def _make_mock_multi_query_connection(

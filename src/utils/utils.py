@@ -24,11 +24,20 @@ from typing import Any, TypedDict
 
 import boto3
 
+from src.utils.constants import POSTGRES_DEFAULT_WINDOW_MS
 from src.utils.observability import CORRELATION_ID_RESPONSE_HEADER, append_request_context, bind_request_context
 
 logger = logging.getLogger(__name__)
 
 type QueryRow = dict[str, Any]
+
+
+class RequestValidationError(Exception):
+    """Reject a request with a prebuilt error response."""
+
+    def __init__(self, error_response: dict[str, Any]) -> None:
+        super().__init__("Request validation failed.")
+        self.error_response = error_response
 
 
 class Pagination(TypedDict):
@@ -92,6 +101,11 @@ def build_success_response(data: list[QueryRow], pagination: Pagination) -> dict
     )
 
 
+def _build_result_response(key: str, result: dict[str, Any]) -> dict[str, Any]:
+    """Build a JSON success response carrying a non-paginated result under `key`."""
+    return _build_json_response(200, {"success": True, "statusCode": 200, key: result})
+
+
 def build_aggregations_response(aggregations: dict[str, Any]) -> dict[str, Any]:
     """Build a standardized JSON success response body for a window-wide aggregation result.
     Args:
@@ -99,14 +113,55 @@ def build_aggregations_response(aggregations: dict[str, Any]) -> dict[str, Any]:
     Returns:
         A dictionary compatible with API Gateway Lambda Proxy integration.
     """
-    return _build_json_response(
-        200,
-        {
-            "success": True,
-            "statusCode": 200,
-            "aggregations": aggregations,
-        },
-    )
+    return _build_result_response("aggregations", aggregations)
+
+
+def build_breakdowns_response(breakdowns: dict[str, Any]) -> dict[str, Any]:
+    """Build a standardized JSON success response body for a window-wide breakdown result.
+    Args:
+        breakdowns: The breakdown result, already converted to a plain dict.
+    Returns:
+        A dictionary compatible with API Gateway Lambda Proxy integration.
+    """
+    return _build_result_response("breakdowns", breakdowns)
+
+
+def resolve_request_window(timestamp_start: Any, timestamp_end: Any) -> tuple[int, int]:
+    """Validate raw request bounds and resolve an ordered time window.
+    Args:
+        timestamp_start: Raw inclusive start bound in epoch milliseconds, or `None` for *now - 7 days*.
+        timestamp_end: Raw inclusive end bound in epoch milliseconds, or `None` for *now*.
+    Returns:
+        Ordered integer bounds, sampling the clock once only if a bound is missing.
+    Raises:
+        RequestValidationError: If a bound has an invalid type or the resolved start exceeds the end;
+            carries a 400 response.
+    """
+    for field_name, value in (("timestamp_start", timestamp_start), ("timestamp_end", timestamp_end)):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+            logger.warning("Request rejected: timestamp field must be an integer.", extra={"field": field_name})
+            raise RequestValidationError(
+                build_error_response(400, "validation", f"Field '{field_name}' must be an integer (epoch ms).")
+            )
+
+    if timestamp_start is None or timestamp_end is None:
+        now_ms = int(time.time() * 1000)
+        if timestamp_start is None:
+            timestamp_start = now_ms - POSTGRES_DEFAULT_WINDOW_MS
+        if timestamp_end is None:
+            timestamp_end = now_ms
+
+    if timestamp_start > timestamp_end:
+        logger.warning(
+            "Request rejected: timestamp_start exceeds timestamp_end.",
+            extra={"timestamp_start": timestamp_start, "timestamp_end": timestamp_end},
+        )
+        raise RequestValidationError(
+            build_error_response(
+                400, "validation", "Field 'timestamp_start' must be less than or equal to 'timestamp_end'."
+            )
+        )
+    return timestamp_start, timestamp_end
 
 
 def resolve_request_topic(event: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:

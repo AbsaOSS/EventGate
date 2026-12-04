@@ -24,7 +24,13 @@ from typing import Any
 from src.readers.reader_postgres import ReaderPostgres
 from src.utils.constants import POSTGRES_DEFAULT_LIMIT, SUPPORTED_STATS_TOPICS
 from src.utils.observability import append_request_context
-from src.utils.utils import build_error_response, build_success_response, resolve_request_topic
+from src.utils.utils import (
+    RequestValidationError,
+    build_error_response,
+    build_success_response,
+    resolve_request_topic,
+    resolve_request_window,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -86,17 +92,16 @@ class HandlerStats:
             logger.warning("Request rejected: request body is not a JSON object.")
             return build_error_response(400, "validation", "Request body must be a JSON object.")
 
-        timestamp_start = body.get("timestamp_start")
-        timestamp_end = body.get("timestamp_end")
+        try:
+            timestamp_start, timestamp_end = resolve_request_window(
+                body.get("timestamp_start"), body.get("timestamp_end")
+            )
+        except RequestValidationError as exc:
+            return exc.error_response
+
         cursor = body.get("cursor")
         limit: int = body.get("limit", POSTGRES_DEFAULT_LIMIT)
 
-        if timestamp_start is not None and (isinstance(timestamp_start, bool) or not isinstance(timestamp_start, int)):
-            self._log_field_rejected("timestamp_start")
-            return build_error_response(400, "validation", "Field 'timestamp_start' must be an integer (epoch ms).")
-        if timestamp_end is not None and (isinstance(timestamp_end, bool) or not isinstance(timestamp_end, int)):
-            self._log_field_rejected("timestamp_end")
-            return build_error_response(400, "validation", "Field 'timestamp_end' must be an integer (epoch ms).")
         if cursor is not None and (isinstance(cursor, bool) or not isinstance(cursor, int)):
             self._log_field_rejected("cursor")
             return build_error_response(400, "validation", "Field 'cursor' must be an integer (internal_id).")

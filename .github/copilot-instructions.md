@@ -10,11 +10,12 @@ Structure
 - Handlers: `src/handlers/` (HandlerApi, HandlerToken, HandlerTopic, HandlerHealth, HandlerStats, HandlerNamedQuery)
 - Writers: `src/writers/` (inherit from `Writer` base class)
 - Readers: `src/readers/` (read-only database access for stats)
-- Named queries: `POST /stats/{topic}/query/{query_name}`; public names are discovered from `src/readers/sql/*.sql` by `src/readers/query_catalog.py`, no Python registry
-  - `jobs_detail_queries.sql`: `<name>` + `<name>_with_cursor` (paginated)
-  - `aggregation_queries.sql`: `<name>_summary` + `<name>_timeline_hourly` + `<name>_timeline_daily` (no `cursor`/`limit`)
-  - Both families accept optional `source_app` and `tenant_id` filters (exact match, `null` = no filter)
-  - Public names must not clash across families; `stats.sql` queries stay private
+- Named queries: `POST /stats/{topic}/query/{query_name}`; `HandlerNamedQuery._query_routes` explicitly exposes `runs_jobs_detail`, `runs_jobs_detail_aggregation`, and `runs_jobs_detail_breakdowns`
+  - `src/readers/sql/runs.sql` contains four statements: detail, aggregation summary, parameterized timeline, and breakdowns
+  - Stats and named detail share SQL with optional cursor/source/tenant filters, but retain their separate response formatters
+  - Aggregation and breakdown routes have no `cursor`/`limit`; all named routes accept optional exact-match `source_app`/`tenant_id` filters (`null` = no filter)
+  - SQL loading is lazy/cached through `ReaderQueries`; internal SQL statements never become public routes automatically
+  - Add another topic-oriented SQL file only when another topic is supported
   - aiosql methods are dynamic: access with `getattr(queries, "name").sql`
 - Config: `conf/config.json`, `conf/access.json`, `conf/topic_schemas/*.json`
 
@@ -25,7 +26,7 @@ Python style
 - Use built-in generics for type hints
 - Use `logging.getLogger(__name__)`, not print
 - Structured logging: constant message + data in `extra`: `logger.info("Message accepted.", extra={"writer": name})`
-- Do not re-log `topic`, `user`, `resource`, `http_method` or the Lambda context; they are bound per request in `src/utils/observability.py`
+- Do not repeat bound request keys (`topic`, `user`, `resource`, `http_method`, or Lambda context) in individual log extras
 - `logger.exception()` only inside an `except` block; outside it pass `exc_info=exc` to `logger.error()`
 - F-strings in exceptions: `raise ValueError(f"Error {var}")`
 - All imports at top of file (never inside functions)
@@ -39,12 +40,16 @@ Python style
 - Levels: TRACE payloads, DEBUG steps, INFO request outcomes, WARNING rejected requests, ERROR actionable failures
 
 Patterns
+- Reuse existing helpers before adding new abstractions; prefer simple explicit implementations unless current requirements justify generalization
+- In topic-based handlers, use `resolve_request_topic(event)` for topic normalization, missing-topic handling, and request-log binding
 - `__init__` methods must not raise exceptions; defer validation and connection to first use (lazy init)
 - Writers: inherit from `Writer(ABC)`, implement `write(topic, message) -> (bool, str|None)` and `check_health() -> (bool, str)`
 - PostgreSQL: `WriterPostgres` and `ReaderPostgres` cache a single connection per instance
+- Finish PostgreSQL reader transactions on both success and failure; multi-SELECT responses requiring a consistent snapshot must share one read-only REPEATABLE READ transaction
 - Route dispatch via `ROUTE_MAP` dict mapping routes to handler functions in `event_gate_lambda.py` and `event_stats_lambda.py`
 - Separate business logic from environment access (env vars, file I/O, network calls)
 - No duplicate validation; centralize parsing in one layer where practical
+- Prefer bound parameters to duplicated SQL that differs only in values or optional filters
 - Preserve existing formatting and conventions
 - Keep API Gateway response structure stable: `{"statusCode": int, "headers": {...}, "body": "..."}`
 - Keep error response format stable: `{"success": false, "statusCode": int, "errors": [...]}`

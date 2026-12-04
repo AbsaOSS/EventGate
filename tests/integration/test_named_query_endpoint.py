@@ -19,9 +19,11 @@ import json
 import time
 import uuid
 from collections.abc import Generator
+from contextlib import closing
 from datetime import datetime, timezone
 from typing import Any
 
+import psycopg2
 from psycopg2.extensions import TRANSACTION_STATUS_IDLE, cursor, parse_dsn
 import pytest
 
@@ -105,9 +107,7 @@ def test_timeline_buckets_are_utc_aligned(
         db_cursor.execute("SET TIME ZONE %s", ("Asia/Kathmandu",))
     connection.commit()
 
-    result = aggregation_reader.read_aggregations(
-        "runs_jobs_detail_aggregation", window_start, window_start + window_days * 24 * 60 * 60 * 1000
-    )
+    result = aggregation_reader.read_aggregations(window_start, window_start + window_days * 24 * 60 * 60 * 1000)
 
     assert 1 == result.total_runs
     assert 1 == result.timeline.entries[0].total
@@ -129,20 +129,20 @@ def test_aggregation_uses_one_snapshot_during_intervening_insert(
     connection.rollback()
     inserted = False
 
-    class InsertAfterSummaryCursor(cursor):
-        """Commit a job through the separate ingestion connection after the first summary read."""
+    class InsertAfterFirstReadCursor(cursor):
+        """Commit a job through the separate ingestion connection after the first read (the summary)."""
 
-        def fetchone(self) -> tuple[Any, ...] | None:
+        def fetchall(self) -> list[tuple[Any, ...]]:
             nonlocal inserted
-            row = super().fetchone()
+            rows = super().fetchall()
             if not inserted:
                 # Commit a second job on another connection after the summary SELECT, before the timeline SELECT.
                 _post_job(eventgate_client, valid_token, "failed", None, "cq-snapshot-test", timestamp)
                 inserted = True
-            return row
+            return rows
 
-    connection.cursor_factory = InsertAfterSummaryCursor
-    first = aggregation_reader.read_aggregations("runs_jobs_detail_aggregation", timestamp, timestamp)
+    connection.cursor_factory = InsertAfterFirstReadCursor
+    first = aggregation_reader.read_aggregations(timestamp, timestamp)
 
     # Both reads must still see only the original job, despite the committed insert between them.
     assert inserted
@@ -154,7 +154,7 @@ def test_aggregation_uses_one_snapshot_during_intervening_insert(
     assert 0 == sum(entry.failed for entry in first.timeline.entries)
     assert TRANSACTION_STATUS_IDLE == connection.get_transaction_status()
 
-    second = aggregation_reader.read_aggregations("runs_jobs_detail_aggregation", timestamp, timestamp)
+    second = aggregation_reader.read_aggregations(timestamp, timestamp)
 
     # The next transaction must see both jobs, including the newly committed failed job.
     assert 2 == second.total_runs
@@ -225,6 +225,79 @@ class TestNamedQueryFilters:
         entries = aggregations["timeline"]["entries"]
         assert total == sum(entry["total"] for entry in entries)
         assert counts == {status: sum(entry[status] for entry in entries) for status in counts}
+
+        response = stats_client.post_named_query("public.cps.za.runs", "runs_jobs_detail_breakdowns", body)
+
+        assert 200 == response["statusCode"]
+        breakdowns = json.loads(response["body"])["breakdowns"]
+        for dimension, identifier in (("by_tenant", "tenant_id"), ("by_source", "source_app")):
+            expected: dict[str, dict[str, Any]] = {}
+            for index in expected_indices:
+                event = filter_events[index]
+                group = expected.setdefault(
+                    event[identifier],
+                    {identifier: event[identifier], "total": 0, "succeeded": 0, "failed": 0, "killed": 0, "skipped": 0},
+                )
+                group["total"] += 1
+                group[event["jobs"][0]["status"]] += 1
+            assert [expected[key] for key in sorted(expected)] == breakdowns[dimension]
+
+
+class TestNamedQueryBreakdowns:
+    """Prove distribution SQL at job-row grain with raw identifiers and statuses."""
+
+    @pytest.fixture(scope="class")
+    def breakdown_window(
+        self, eventgate_client: EventGateTestClient, valid_token: str, postgres_container: str
+    ) -> dict[str, int]:
+        timestamp = int(datetime(2024, 8, 1, tzinfo=timezone.utc).timestamp() * 1000)
+        event = _post_job(eventgate_client, valid_token, "succeeded", None, "zApp", timestamp, "Ztenant")
+        _post_job(eventgate_client, valid_token, "failed", None, "AApp", timestamp + 1000, "atenant")
+        _post_job(eventgate_client, valid_token, "succeeded", None, "aApp", timestamp, "Atenant")
+        _post_job(eventgate_client, valid_token, "failed", None, "excluded", timestamp - 1, "excluded")
+        # Include multiple jobs, a DB-supported status outside the ingestion enum, and job times outside the window.
+        with closing(psycopg2.connect(postgres_container)) as connection, connection:
+            with connection.cursor() as db_cursor:
+                db_cursor.executemany(
+                    """INSERT INTO public_cps_za_runs_jobs (event_id, catalog_id, status, timestamp_start, timestamp_end)
+                       VALUES (%s, 'db.schema.extra', %s, %s, %s)""",
+                    [
+                        (event["event_id"], status, timestamp + 100_000, timestamp + 160_000)
+                        for status in ("failed", "failed", "killed", "skipped", "running")
+                    ],
+                )
+        return {"timestamp_start": timestamp, "timestamp_end": timestamp + 1000}
+
+    def test_complete_alphabetical_distributions(
+        self, stats_client: EventStatsTestClient, breakdown_window: dict[str, int]
+    ) -> None:
+        response = stats_client.post_named_query("public.cps.za.runs", "runs_jobs_detail_breakdowns", breakdown_window)
+
+        assert 200 == response["statusCode"]
+        result = json.loads(response["body"])["breakdowns"]
+        assert breakdown_window == result["window"]
+        assert [
+            {"tenant_id": "Atenant", "total": 1, "succeeded": 1, "failed": 0, "killed": 0, "skipped": 0},
+            {"tenant_id": "Ztenant", "total": 6, "succeeded": 1, "failed": 2, "killed": 1, "skipped": 1},
+            {"tenant_id": "atenant", "total": 1, "succeeded": 0, "failed": 1, "killed": 0, "skipped": 0},
+        ] == result["by_tenant"]
+        assert [
+            {"source_app": "AApp", "total": 1, "succeeded": 0, "failed": 1, "killed": 0, "skipped": 0},
+            {"source_app": "aApp", "total": 1, "succeeded": 1, "failed": 0, "killed": 0, "skipped": 0},
+            {"source_app": "zApp", "total": 6, "succeeded": 1, "failed": 2, "killed": 1, "skipped": 1},
+        ] == result["by_source"]
+
+    def test_empty_window_releases_transaction(
+        self, aggregation_reader: ReaderPostgres, breakdown_window: dict[str, int]
+    ) -> None:
+        result = aggregation_reader.read_breakdowns(
+            breakdown_window["timestamp_end"] + 1,
+            breakdown_window["timestamp_end"] + 2,
+        )
+
+        assert [] == result.by_tenant
+        assert [] == result.by_source
+        assert TRANSACTION_STATUS_IDLE == aggregation_reader._get_connection().get_transaction_status()
 
 
 def test_unknown_query_name_returns_400(stats_client: EventStatsTestClient) -> None:

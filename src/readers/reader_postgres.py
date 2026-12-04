@@ -18,20 +18,31 @@
 
 import logging
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import cached_property
+from pathlib import Path
 from typing import Any
 
+import aiosql
 import psycopg2.extensions
-from aiosql.queries import Queries
+from aiosql.utils import SQLLoadException, SQLParseException
 from botocore.exceptions import BotoCoreError, ClientError
 
-from src.readers.aggregation_models import AggregationsWindow, RunsJobsAggregations, Timeline, TimelineEntry
-from src.readers.query_catalog import QueryFamily, load_queries, load_query_family
+from src.readers.aggregation_models import (
+    AggregationsWindow,
+    RunsJobsAggregations,
+    RunsJobsBreakdowns,
+    SourceBreakdown,
+    TenantBreakdown,
+    Timeline,
+    TimelineEntry,
+)
 from src.utils.constants import (
     AGGREGATION_BUCKET_THRESHOLD_MS,
     POSTGRES_DEFAULT_LIMIT,
-    POSTGRES_DEFAULT_WINDOW_MS,
     POSTGRES_MAX_LIMIT,
     POSTGRES_STATEMENT_TIMEOUT_MS,
     REQUIRED_CONNECTION_FIELDS,
@@ -44,9 +55,25 @@ from src.writers.writer import HealthCheckError
 
 logger = logging.getLogger(__name__)
 
+_SQL_DIR = Path(__file__).parent / "sql"
+
 type DbRow = tuple[Any, ...]
 type RawQueryResult = tuple[list[str], list[DbRow]]
 type AggregationQueryResult = tuple[dict[str, Any], list[dict[str, Any]]]
+
+
+class QueryConfigurationError(RuntimeError):
+    """Reader SQL could not be loaded or is missing a required statement."""
+
+
+@dataclass(frozen=True)
+class ReaderQueries:
+    """Typed holder for the runs reader's SQL statements."""
+
+    jobs_detail: str
+    aggregation_summary: str
+    aggregation_timeline: str
+    breakdowns: str
 
 
 class ReaderPostgres(PostgresBase):
@@ -61,13 +88,18 @@ class ReaderPostgres(PostgresBase):
         return f"-c statement_timeout={POSTGRES_STATEMENT_TIMEOUT_MS} -c default_transaction_read_only=on"
 
     @cached_property
-    def _queries(self) -> Queries:
-        """Load native aiosql queries with separate public family namespaces."""
-        return load_queries()
-
-    def get_query_family(self, query_name: str) -> QueryFamily | None:
-        """Discover a public query's family without accessing database configuration."""
-        return load_query_family(self._queries, query_name)
+    def _queries(self) -> ReaderQueries:
+        """Load and cache the required SQL statements without accessing the database."""
+        try:
+            queries = aiosql.from_path(_SQL_DIR / "runs.sql", "psycopg2")
+            return ReaderQueries(
+                jobs_detail=getattr(queries, "runs_jobs_detail").sql,
+                aggregation_summary=getattr(queries, "runs_jobs_detail_aggregation_summary").sql,
+                aggregation_timeline=getattr(queries, "runs_jobs_detail_aggregation_timeline").sql,
+                breakdowns=getattr(queries, "runs_jobs_detail_breakdowns").sql,
+            )
+        except (OSError, ValueError, AttributeError, SQLLoadException, SQLParseException) as exc:
+            raise QueryConfigurationError("SQL query configuration error.") from exc
 
     def _require_connection_config(self) -> PostgresConfig:
         """Load and validate the PostgreSQL connection config, or raise.
@@ -92,17 +124,15 @@ class ReaderPostgres(PostgresBase):
 
     def read_stats(
         self,
-        timestamp_start: int | None = None,
-        timestamp_end: int | None = None,
+        timestamp_start: int,
+        timestamp_end: int,
         cursor: int | None = None,
         limit: int = POSTGRES_DEFAULT_LIMIT,
     ) -> tuple[list[QueryRow], Pagination]:
         """Query run/job statistics with keyset pagination.
         Args:
-            timestamp_start: Start of time window in epoch milliseconds.
-                Defaults to *now - 7 days*.
-            timestamp_end: End of time window in epoch milliseconds.
-                Defaults to *now*.
+            timestamp_start: Resolved inclusive start of time window in epoch milliseconds.
+            timestamp_end: Resolved inclusive end of time window in epoch milliseconds.
             cursor: Last `internal_id` from previous page (keyset pagination).
             limit: Maximum number of rows per page.
         Returns:
@@ -111,104 +141,49 @@ class ReaderPostgres(PostgresBase):
         Raises:
             RuntimeError: On database connectivity or query errors.
         """
+        queries = self._queries
         self._require_connection_config()
 
         limit = max(1, min(limit, POSTGRES_MAX_LIMIT))
-        now_ms = int(time.time() * 1000)  # Milliseconds since the Unix epoch.
-        ts_start = timestamp_start if timestamp_start is not None else (now_ms - POSTGRES_DEFAULT_WINDOW_MS)
-        ts_end = timestamp_end if timestamp_end is not None else now_ms
 
         started_at = time.perf_counter()
         logger.debug(
             "Running stats query.",
-            extra={"ts_start": ts_start, "ts_end": ts_end, "cursor": cursor, "limit": limit},
+            extra={"ts_start": timestamp_start, "ts_end": timestamp_end, "cursor": cursor, "limit": limit},
         )
-        try:
-            col_names, raw_rows = self._execute_with_retry(
-                lambda conn: self._run_stats_query(conn, ts_start, ts_end, cursor, limit)
-            )
-        except PsycopgError as exc:
-            self._close_connection()
-            raise RuntimeError(f"Database query error: {exc}") from exc
+        col_names, raw_rows = self._execute_read(
+            lambda conn: self._run_jobs_detail_query(
+                conn, queries.jobs_detail, timestamp_start, timestamp_end, cursor, limit
+            ),
+            "Database query error",
+        )
 
-        rows = [dict(zip(col_names, row, strict=True)) for row in raw_rows]
-
-        has_more = len(rows) > limit
-        if has_more:
-            rows = rows[:limit]
-
-        next_cursor: int | None = None
-        if has_more and rows:
-            next_cursor = rows[-1]["internal_id"]
-
+        rows, pagination = self._paginate(col_names, raw_rows, limit)
         rows = [self._format_row(row) for row in rows]
-
-        pagination: Pagination = {
-            "cursor": next_cursor,
-            "has_more": has_more,
-            "limit": limit,
-        }
 
         logger.debug(
             "Stats query returned rows.",
             extra={
                 "row_count": len(rows),
-                "has_more": has_more,
+                "has_more": pagination["has_more"],
                 "query_duration_ms": round((time.perf_counter() - started_at) * 1000, 2),
             },
         )
         return rows, pagination
 
-    def _run_stats_query(
+    def read_jobs_detail(
         self,
-        connection: psycopg2.extensions.connection,
-        ts_start: int,
-        ts_end: int,
-        cursor: int | None,
-        limit: int,
-    ) -> RawQueryResult:
-        """Execute the stats SQL query and return column names and raw rows."""
-        try:
-            with connection.cursor() as db_cursor:
-                if cursor is not None:
-                    db_cursor.execute(
-                        getattr(self._queries, "get_stats_with_cursor").sql,
-                        {"ts_start": ts_start, "ts_end": ts_end, "cursor_id": cursor, "lim": limit + 1},
-                    )
-                else:
-                    db_cursor.execute(
-                        getattr(self._queries, "get_stats").sql,
-                        {"ts_start": ts_start, "ts_end": ts_end, "lim": limit + 1},
-                    )
-                if db_cursor.description is None:
-                    raise RuntimeError("Stats query returned no result description.")
-                col_names = [desc[0] for desc in db_cursor.description]
-                raw_rows = db_cursor.fetchall()
-        finally:
-            # PostgreSQL (psycopg2) wraps every statement, including SELECT, in an implicit transaction.
-            # Without an explicit commit or rollback, the connection stays "idle in transaction".
-            try:
-                connection.rollback()
-            except PsycopgError:
-                logger.debug("Failed to close the implicit transaction. Closing cached connection.", exc_info=True)
-                self._close_connection()
-        return col_names, raw_rows
-
-    def read_named_query(
-        self,
-        query_name: str,
-        timestamp_start: int | None = None,
-        timestamp_end: int | None = None,
+        timestamp_start: int,
+        timestamp_end: int,
         cursor: int | None = None,
         limit: int = POSTGRES_DEFAULT_LIMIT,
         source_app: str | None = None,
         tenant_id: str | None = None,
     ) -> tuple[list[QueryRow], Pagination]:
-        """Execute a predefined named query with keyset pagination.
+        """Read run/job details with keyset pagination and optional filters.
         Args:
-            query_name: Public query identifier discovered from the jobs-detail SQL file.
-            timestamp_start: Start of time window in epoch milliseconds (default to *now - 7 days*).
-            timestamp_end: End of time window in epoch milliseconds (default to *now*).
+            timestamp_start: Resolved inclusive start of time window in epoch milliseconds.
+            timestamp_end: Resolved inclusive end of time window in epoch milliseconds.
             cursor: Last `internal_id` from previous page (keyset pagination).
             limit: Maximum number of rows per page.
             source_app: Exact source application filter, or `None` for all applications.
@@ -217,144 +192,195 @@ class ReaderPostgres(PostgresBase):
             Tuple of (rows, pagination), where each row is a dict with raw and
             computed columns and pagination contains cursor info.
         Raises:
-            RuntimeError: On unknown query name or database connectivity/query errors.
+            RuntimeError: On SQL configuration or database connectivity/query errors.
         """
-        if self.get_query_family(query_name) != "jobs_detail":
-            raise RuntimeError(f"Unknown named query: {query_name}.")
-
+        queries = self._queries
         self._require_connection_config()
 
         limit = max(1, min(limit, POSTGRES_MAX_LIMIT))
-        now_ms = int(time.time() * 1000)  # Milliseconds since the Unix epoch.
-        ts_start = timestamp_start if timestamp_start is not None else (now_ms - POSTGRES_DEFAULT_WINDOW_MS)
-        ts_end = timestamp_end if timestamp_end is not None else now_ms
 
-        queries = getattr(self._queries, "jobs_detail")
-        sql = getattr(queries, query_name).sql
-        sql_with_cursor = getattr(queries, f"{query_name}_with_cursor").sql
+        col_names, raw_rows = self._execute_read(
+            lambda conn: self._run_jobs_detail_query(
+                conn, queries.jobs_detail, timestamp_start, timestamp_end, cursor, limit, source_app, tenant_id
+            ),
+            "Database query error",
+        )
 
-        try:
-            col_names, raw_rows = self._execute_with_retry(
-                lambda conn: self._run_named_query(
-                    conn, sql, sql_with_cursor, ts_start, ts_end, cursor, limit, source_app, tenant_id
-                )
-            )
-        except PsycopgError as exc:
-            self._close_connection()
-            raise RuntimeError(f"Database query error: {exc}") from exc
-
-        rows = [dict(zip(col_names, row, strict=True)) for row in raw_rows]
-
-        has_more = len(rows) > limit
-        if has_more:
-            rows = rows[:limit]
-
-        next_cursor: int | None = None
-        if has_more and rows:
-            next_cursor = rows[-1]["internal_id"]
-
+        rows, pagination = self._paginate(col_names, raw_rows, limit)
         rows = [self._format_runs_jobs_detail_row(row) for row in rows]
 
-        pagination: Pagination = {
-            "cursor": next_cursor,
-            "has_more": has_more,
-            "limit": limit,
-        }
-
-        logger.debug("Named query %s returned %d rows.", query_name, len(rows))
+        logger.debug(
+            "Jobs detail query returned rows.", extra={"query_name": "runs_jobs_detail", "row_count": len(rows)}
+        )
         return rows, pagination
 
-    def _run_named_query(
+    def _run_jobs_detail_query(
         self,
         connection: psycopg2.extensions.connection,
         sql: str,
-        sql_with_cursor: str,
         ts_start: int,
         ts_end: int,
         cursor: int | None,
         limit: int,
-        source_app: str | None,
-        tenant_id: str | None,
+        source_app: str | None = None,
+        tenant_id: str | None = None,
     ) -> RawQueryResult:
-        """Execute a named SQL query and return column names and raw rows."""
+        """Execute the shared stats/detail SQL with all optional parameters."""
         params: dict[str, Any] = {
             "ts_start": ts_start,
             "ts_end": ts_end,
             "lim": limit + 1,
+            "cursor_id": cursor,
             "source_app": source_app,
             "tenant_id": tenant_id,
         }
+        return self._run_query(connection, sql, params)
+
+    @contextmanager
+    def _read_cursor(self, connection: psycopg2.extensions.connection) -> Iterator[psycopg2.extensions.cursor]:
+        """Close the read cursor and release its transaction on every exit."""
         try:
             with connection.cursor() as db_cursor:
-                if cursor is not None:
-                    params["cursor_id"] = cursor
-                    db_cursor.execute(sql_with_cursor, params)
-                else:
-                    db_cursor.execute(sql, params)
-                if db_cursor.description is None:
-                    raise RuntimeError("Named query returned no result description.")
-                col_names = [desc[0] for desc in db_cursor.description]
-                raw_rows = db_cursor.fetchall()
+                yield db_cursor
         finally:
-            # PostgreSQL (psycopg2) wraps every statement, including SELECT, in an implicit transaction.
-            # Without an explicit commit or rollback, the connection stays "idle in transaction".
+            # Closing the cursor alone leaves SELECT's implicit transaction open.
             try:
                 connection.rollback()
             except PsycopgError:
                 logger.debug("Failed to close the implicit transaction. Closing cached connection.", exc_info=True)
                 self._close_connection()
-        return col_names, raw_rows
+
+    @staticmethod
+    def _fetch(db_cursor: psycopg2.extensions.cursor, sql: str, params: dict[str, Any]) -> RawQueryResult:
+        """Execute one SELECT on an open cursor and return its column names and rows."""
+        db_cursor.execute(sql, params)
+        if db_cursor.description is None:
+            raise RuntimeError("Query returned no result description.")
+        return [desc[0] for desc in db_cursor.description], db_cursor.fetchall()
+
+    def _run_query(
+        self,
+        connection: psycopg2.extensions.connection,
+        sql: str,
+        params: dict[str, Any],
+    ) -> RawQueryResult:
+        """Execute one SELECT and release its implicit read-only transaction."""
+        with self._read_cursor(connection) as db_cursor:
+            return self._fetch(db_cursor, sql, params)
+
+    @staticmethod
+    def _paginate(col_names: list[str], raw_rows: list[DbRow], limit: int) -> tuple[list[dict[str, Any]], Pagination]:
+        """Turn raw rows fetched with `limit + 1` into row dicts and keyset pagination info."""
+        rows = [dict(zip(col_names, row, strict=True)) for row in raw_rows]
+        has_more = len(rows) > limit
+        if has_more:
+            rows = rows[:limit]
+        next_cursor = rows[-1]["internal_id"] if has_more and rows else None
+        return rows, {"cursor": next_cursor, "has_more": has_more, "limit": limit}
+
+    def _execute_read[T](self, operation: Callable[[psycopg2.extensions.connection], T], error_label: str) -> T:
+        """Run a read with retry; on `PsycopgError` close the cached connection and raise `RuntimeError`."""
+        try:
+            return self._execute_with_retry(operation)
+        except PsycopgError as exc:
+            self._close_connection()
+            raise RuntimeError(f"{error_label}: {exc}") from exc
 
     def read_aggregations(
         self,
-        query_name: str,
-        timestamp_start: int | None = None,
-        timestamp_end: int | None = None,
+        timestamp_start: int,
+        timestamp_end: int,
         source_app: str | None = None,
         tenant_id: str | None = None,
     ) -> RunsJobsAggregations:
-        """Execute a predefined window-wide aggregation named query.
+        """Read window-wide run/job aggregations and a bucketed timeline.
         Args:
-            query_name: Public query identifier discovered from the aggregation SQL file.
-            timestamp_start: Start of time window in epoch milliseconds (default to *now - 7 days*).
-            timestamp_end: End of time window in epoch milliseconds (default to *now*).
+            timestamp_start: Resolved inclusive start of time window in epoch milliseconds.
+            timestamp_end: Resolved inclusive end of time window in epoch milliseconds.
             source_app: Exact source application filter, or `None` for all applications.
             tenant_id: Exact raw tenant identifier filter, or `None` for all tenants.
         Returns:
             `RunsJobsAggregations` with window-wide totals, success rate, and a bucketed timeline.
         Raises:
-            RuntimeError: On unknown query name or database connectivity/query errors.
+            RuntimeError: On SQL configuration or database connectivity/query errors.
         """
-        if self.get_query_family(query_name) != "aggregation":
-            raise RuntimeError(f"Unknown aggregation query: {query_name}.")
-
+        queries = self._queries
         self._require_connection_config()
 
-        now_ms = int(time.time() * 1000)  # Milliseconds since the Unix epoch.
-        ts_start = timestamp_start if timestamp_start is not None else (now_ms - POSTGRES_DEFAULT_WINDOW_MS)
-        ts_end = timestamp_end if timestamp_end is not None else now_ms
-
-        window_ms = ts_end - ts_start
+        window_ms = timestamp_end - timestamp_start
         bucket = TIMELINE_BUCKET_HOUR if window_ms <= AGGREGATION_BUCKET_THRESHOLD_MS else TIMELINE_BUCKET_DAY
-        timeline_suffix = "timeline_hourly" if bucket == TIMELINE_BUCKET_HOUR else "timeline_daily"
-        queries = getattr(self._queries, "aggregation")
-        summary_sql = getattr(queries, f"{query_name}_summary").sql
-        timeline_sql = getattr(queries, f"{query_name}_{timeline_suffix}").sql
+        summary_row, timeline_rows = self._execute_read(
+            lambda conn: self._run_aggregation_queries(
+                conn,
+                queries.aggregation_summary,
+                queries.aggregation_timeline,
+                timestamp_start,
+                timestamp_end,
+                source_app,
+                tenant_id,
+                bucket,
+            ),
+            "Database aggregation query error",
+        )
 
-        try:
-            summary_row, timeline_rows = self._execute_with_retry(
-                lambda conn: self._run_aggregation_queries(
-                    conn, summary_sql, timeline_sql, ts_start, ts_end, source_app, tenant_id
-                )
-            )
-        except PsycopgError as exc:
-            self._close_connection()
-            raise RuntimeError(f"Database aggregation query error: {exc}") from exc
+        aggregations = self._build_aggregations(timestamp_start, timestamp_end, bucket, summary_row, timeline_rows)
 
-        aggregations = self._build_aggregations(ts_start, ts_end, bucket, summary_row, timeline_rows)
-
-        logger.debug("Aggregation query %s returned %d timeline buckets.", query_name, len(timeline_rows))
+        logger.debug(
+            "Aggregation query returned timeline buckets.",
+            extra={"query_name": "runs_jobs_detail_aggregation", "bucket_count": len(timeline_rows)},
+        )
         return aggregations
+
+    def read_breakdowns(
+        self,
+        timestamp_start: int,
+        timestamp_end: int,
+        source_app: str | None = None,
+        tenant_id: str | None = None,
+    ) -> RunsJobsBreakdowns:
+        """Read complete tenant/source job-row distributions for the selected window.
+        Args:
+            timestamp_start: Resolved inclusive parent-run start in epoch milliseconds.
+            timestamp_end: Resolved inclusive end bound on parent-run start in epoch milliseconds.
+            source_app: Exact source application filter, or `None` for all applications.
+            tenant_id: Exact raw tenant identifier filter, or `None` for all tenants.
+        Returns:
+            Both distributions, ordered by identifier, with the resolved window.
+        Raises:
+            RuntimeError: On SQL configuration or database connectivity/query errors.
+        """
+        queries = self._queries
+        self._require_connection_config()
+        params = {
+            "ts_start": timestamp_start,
+            "ts_end": timestamp_end,
+            "source_app": source_app,
+            "tenant_id": tenant_id,
+        }
+
+        columns, raw_rows = self._execute_read(
+            lambda conn: self._run_query(conn, queries.breakdowns, params), "Database breakdown query error"
+        )
+
+        by_tenant: list[TenantBreakdown] = []
+        by_source: list[SourceBreakdown] = []
+        for values in raw_rows:
+            row = dict(zip(columns, values, strict=True))
+            identifier = row.pop("identifier")
+            if row.pop("is_source"):
+                by_source.append(SourceBreakdown(source_app=identifier, **row))
+            else:
+                by_tenant.append(TenantBreakdown(tenant_id=identifier, **row))
+
+        logger.debug(
+            "Breakdown query returned groups.",
+            extra={"query_name": "runs_jobs_detail_breakdowns", "group_count": len(raw_rows)},
+        )
+        return RunsJobsBreakdowns(
+            window=AggregationsWindow(timestamp_start=timestamp_start, timestamp_end=timestamp_end),
+            by_tenant=by_tenant,
+            by_source=by_source,
+        )
 
     def _run_aggregation_queries(
         self,
@@ -365,6 +391,7 @@ class ReaderPostgres(PostgresBase):
         ts_end: int,
         source_app: str | None,
         tenant_id: str | None,
+        bucket: str,
     ) -> AggregationQueryResult:
         """Execute summary and timeline queries within one read-only snapshot."""
         params = {
@@ -373,31 +400,12 @@ class ReaderPostgres(PostgresBase):
             "source_app": source_app,
             "tenant_id": tenant_id,
         }
-        try:
-            with connection.cursor() as db_cursor:
-                db_cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-                # Summary: single aggregate row for the whole window.
-                db_cursor.execute(summary_sql, params)
-                if db_cursor.description is None:
-                    raise RuntimeError("Aggregation query returned no result description.")
-                summary_cols = [desc[0] for desc in db_cursor.description]
-                summary_values = db_cursor.fetchone()
-                summary_row = dict(zip(summary_cols, summary_values, strict=True)) if summary_values else {}
-
-                # Timeline: bucketed rows for the heatmap.
-                db_cursor.execute(timeline_sql, params)
-                if db_cursor.description is None:
-                    raise RuntimeError("Timeline query returned no result description.")
-                timeline_cols = [desc[0] for desc in db_cursor.description]
-                timeline_rows = [dict(zip(timeline_cols, row, strict=True)) for row in db_cursor.fetchall()]
-        finally:
-            # PostgreSQL (psycopg2) wraps every statement, including SELECT, in an implicit transaction.
-            # Without an explicit commit or rollback, the connection stays "idle in transaction".
-            try:
-                connection.rollback()
-            except PsycopgError:
-                logger.debug("Failed to close the implicit transaction. Closing cached connection.", exc_info=True)
-                self._close_connection()
+        with self._read_cursor(connection) as db_cursor:
+            db_cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            summary_cols, summary_raw = self._fetch(db_cursor, summary_sql, params)
+            timeline_cols, timeline_raw = self._fetch(db_cursor, timeline_sql, {**params, "bucket": bucket})
+        summary_row = dict(zip(summary_cols, summary_raw[0], strict=True)) if summary_raw else {}
+        timeline_rows = [dict(zip(timeline_cols, row, strict=True)) for row in timeline_raw]
         return summary_row, timeline_rows
 
     @staticmethod

@@ -16,12 +16,17 @@
 
 
 import json
+import logging
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from pytest_mock import MockerFixture
 
 from src.handlers.handler_stats import HandlerStats
+from src.utils.constants import POSTGRES_DEFAULT_WINDOW_MS
+
+NOW_MS = 2_000_000_000_000
 
 
 @pytest.fixture
@@ -39,8 +44,10 @@ def mock_reader() -> MagicMock:
 def handler(
     topics: dict[str, dict[str, Any]],
     mock_reader: MagicMock,
+    mocker: MockerFixture,
 ) -> HandlerStats:
     """Create HandlerStats with mocked dependencies."""
+    mocker.patch("src.utils.utils.time.time", return_value=NOW_MS / 1000)
     return HandlerStats(
         topics=topics,
         reader_postgres=mock_reader,
@@ -67,7 +74,7 @@ def _make_event(
 class TestHandlerStatsSuccess:
     """Tests for successful stats queries."""
 
-    def test_returns_200_with_data(self, handler: HandlerStats) -> None:
+    def test_returns_200_with_data(self, handler: HandlerStats, mock_reader: MagicMock) -> None:
         """Test successful query returns 200 with data and pagination."""
         response = handler.handle_request(_make_event())
 
@@ -78,6 +85,11 @@ class TestHandlerStatsSuccess:
         assert "pagination" in body
         assert 1 == len(body["data"])
         assert "ev1" == body["data"][0]["event_id"]
+        params = mock_reader.read_stats.call_args.kwargs
+        assert (NOW_MS - POSTGRES_DEFAULT_WINDOW_MS, NOW_MS) == (
+            params["timestamp_start"],
+            params["timestamp_end"],
+        )
 
     def test_passes_timestamps_to_reader(self, handler: HandlerStats, mock_reader: MagicMock) -> None:
         """Test that timestamp fields from body are forwarded to reader."""
@@ -102,6 +114,27 @@ class TestHandlerStatsSuccess:
 
 class TestHandlerStatsValidation:
     """Tests for request validation."""
+
+    def test_window_is_validated_before_pagination(
+        self,
+        handler: HandlerStats,
+        mock_reader: MagicMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Report a window error before invalid pagination without calling the reader."""
+        with caplog.at_level(logging.WARNING, logger="src.utils.utils"):
+            response = handler.handle_request(
+                _make_event(body={"timestamp_start": 2000, "timestamp_end": 1000, "limit": 0})
+            )
+
+        assert 400 == response["statusCode"]
+        assert "Field 'timestamp_start' must be less than or equal to 'timestamp_end'." == (
+            json.loads(response["body"])["errors"][0]["message"]
+        )
+        assert [] == mock_reader.mock_calls
+        assert ["Request rejected: timestamp_start exceeds timestamp_end."] == [
+            record.getMessage() for record in caplog.records
+        ]
 
     def test_unknown_topic_returns_404(self, handler: HandlerStats) -> None:
         """Test that unknown topic returns 404."""
@@ -157,18 +190,6 @@ class TestHandlerStatsValidation:
         body = json.loads(response["body"])
         assert "JSON object" in body["errors"][0]["message"]
 
-    def test_invalid_timestamp_start_returns_400(self, handler: HandlerStats) -> None:
-        """Test that non-integer timestamp_start returns 400."""
-        response = handler.handle_request(_make_event(body={"timestamp_start": "bad"}))
-
-        assert 400 == response["statusCode"]
-
-    def test_invalid_timestamp_end_returns_400(self, handler: HandlerStats) -> None:
-        """Test that non-integer timestamp_end returns 400."""
-        response = handler.handle_request(_make_event(body={"timestamp_end": "bad"}))
-
-        assert 400 == response["statusCode"]
-
     def test_invalid_cursor_returns_400(self, handler: HandlerStats) -> None:
         """Test that non-integer cursor returns 400."""
         response = handler.handle_request(_make_event(body={"cursor": "not-an-int"}))
@@ -181,11 +202,19 @@ class TestHandlerStatsValidation:
 
         assert 400 == response["statusCode"]
 
-    def test_boolean_timestamp_start_returns_400(self, handler: HandlerStats) -> None:
-        """Test that boolean timestamp_start is rejected."""
-        response = handler.handle_request(_make_event(body={"timestamp_start": True}))
+    def test_invalid_timestamp_is_rejected_before_reading(
+        self, handler: HandlerStats, mock_reader: MagicMock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Apply shared timestamp type validation without calling the reader."""
+        with caplog.at_level(logging.WARNING, logger="src.utils.utils"):
+            response = handler.handle_request(_make_event(body={"timestamp_start": True}))
 
         assert 400 == response["statusCode"]
+        assert "validation" == json.loads(response["body"])["errors"][0]["type"]
+        assert [] == mock_reader.mock_calls
+        assert ["Request rejected: timestamp field must be an integer."] == [
+            record.getMessage() for record in caplog.records
+        ]
 
     def test_boolean_cursor_returns_400(self, handler: HandlerStats) -> None:
         """Test that boolean cursor is rejected."""
