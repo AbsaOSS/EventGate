@@ -25,10 +25,11 @@ from src.readers.reader_postgres import ReaderPostgres
 from src.utils.constants import POSTGRES_DEFAULT_LIMIT, SUPPORTED_STATS_TOPICS
 from src.utils.observability import append_request_context
 from src.utils.utils import (
+    RequestValidationError,
     build_error_response,
     build_success_response,
     resolve_request_topic,
-    validate_timestamp_order,
+    resolve_request_window,
 )
 
 logger = logging.getLogger(__name__)
@@ -91,27 +92,22 @@ class HandlerStats:
             logger.warning("Request rejected: request body is not a JSON object.")
             return build_error_response(400, "validation", "Request body must be a JSON object.")
 
-        timestamp_start = body.get("timestamp_start")
-        timestamp_end = body.get("timestamp_end")
+        try:
+            timestamp_start, timestamp_end = resolve_request_window(
+                body.get("timestamp_start"), body.get("timestamp_end")
+            )
+        except RequestValidationError as exc:
+            return exc.error_response
+
         cursor = body.get("cursor")
         limit: int = body.get("limit", POSTGRES_DEFAULT_LIMIT)
 
-        if timestamp_start is not None and (isinstance(timestamp_start, bool) or not isinstance(timestamp_start, int)):
-            self._log_field_rejected("timestamp_start")
-            return build_error_response(400, "validation", "Field 'timestamp_start' must be an integer (epoch ms).")
-        if timestamp_end is not None and (isinstance(timestamp_end, bool) or not isinstance(timestamp_end, int)):
-            self._log_field_rejected("timestamp_end")
-            return build_error_response(400, "validation", "Field 'timestamp_end' must be an integer (epoch ms).")
         if cursor is not None and (isinstance(cursor, bool) or not isinstance(cursor, int)):
             self._log_field_rejected("cursor")
             return build_error_response(400, "validation", "Field 'cursor' must be an integer (internal_id).")
         if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
             self._log_field_rejected("limit")
             return build_error_response(400, "validation", "Field 'limit' must be a positive integer.")
-
-        timestamp_start, timestamp_end = ReaderPostgres.resolve_window(timestamp_start, timestamp_end)
-        if error_response := validate_timestamp_order(timestamp_start, timestamp_end):
-            return error_response
 
         # Execute query
         started_at = time.perf_counter()

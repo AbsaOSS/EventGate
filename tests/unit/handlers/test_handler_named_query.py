@@ -65,7 +65,7 @@ def handler(
     mocker: MockerFixture,
 ) -> HandlerNamedQuery:
     """Create HandlerNamedQuery with mocked dependencies."""
-    mocker.patch("src.readers.reader_postgres.time.time", return_value=NOW_MS / 1000)
+    mocker.patch("src.utils.utils.time.time", return_value=NOW_MS / 1000)
     return HandlerNamedQuery(
         topics=topics,
         reader_postgres=mock_reader,
@@ -92,8 +92,8 @@ def _make_event(
 class TestHandlerNamedQuerySuccess:
     """Tests for successful named queries."""
 
-    def test_returns_200_with_data(self, handler: HandlerNamedQuery) -> None:
-        """Test an absent body returns 200 with data and pagination."""
+    def test_returns_200_with_data(self, handler: HandlerNamedQuery, mock_reader: MagicMock) -> None:
+        """Test an absent body uses resolved defaults and returns data with pagination."""
         event = _make_event()
         del event["body"]
 
@@ -105,6 +105,11 @@ class TestHandlerNamedQuerySuccess:
         assert "data" in body
         assert "pagination" in body
         assert "ev1" == body["data"][0]["event_id"]
+        params = mock_reader.read_jobs_detail.call_args.kwargs
+        assert (NOW_MS - POSTGRES_DEFAULT_WINDOW_MS, NOW_MS) == (
+            params["timestamp_start"],
+            params["timestamp_end"],
+        )
 
     def test_forwards_params_to_reader(self, handler: HandlerNamedQuery, mock_reader: MagicMock) -> None:
         """Test that query params are forwarded to the fixed reader operation."""
@@ -122,34 +127,6 @@ class TestHandlerNamedQuerySuccess:
         )
         mock_reader.read_aggregations.assert_not_called()
         mock_reader.read_breakdowns.assert_not_called()
-
-    @pytest.mark.parametrize(
-        "body, expected_window",
-        [
-            (
-                {"timestamp_start": None, "timestamp_end": None},
-                (NOW_MS - POSTGRES_DEFAULT_WINDOW_MS, NOW_MS),
-            ),
-            (
-                {"timestamp_end": NOW_MS - POSTGRES_DEFAULT_WINDOW_MS},
-                (NOW_MS - POSTGRES_DEFAULT_WINDOW_MS, NOW_MS - POSTGRES_DEFAULT_WINDOW_MS),
-            ),
-            ({"timestamp_start": 0, "timestamp_end": 0}, (0, 0)),
-        ],
-    )
-    def test_resolved_window_is_forwarded(
-        self,
-        handler: HandlerNamedQuery,
-        mock_reader: MagicMock,
-        body: dict[str, int | None],
-        expected_window: tuple[int, int],
-    ) -> None:
-        """Forward accepted resolved bounds, including equality, null defaults, and zero."""
-        response = handler.handle_request(_make_event(body=body))
-
-        assert 200 == response["statusCode"]
-        params = mock_reader.read_jobs_detail.call_args.kwargs
-        assert expected_window == (params["timestamp_start"], params["timestamp_end"])
 
 
 class TestHandlerNamedQueryValidation:
@@ -207,58 +184,30 @@ class TestHandlerNamedQueryValidation:
         assert field_name == caplog.records[0].field
 
     @pytest.mark.parametrize(
-        "query_name, body",
-        [
-            ("runs_jobs_detail", {"timestamp_start": 2000, "timestamp_end": 1000}),
-            ("runs_jobs_detail", {"timestamp_end": NOW_MS - POSTGRES_DEFAULT_WINDOW_MS - 1}),
-            ("runs_jobs_detail_aggregation", {"timestamp_end": NOW_MS - POSTGRES_DEFAULT_WINDOW_MS - 1}),
-            ("runs_jobs_detail_breakdowns", {"timestamp_end": NOW_MS - POSTGRES_DEFAULT_WINDOW_MS - 1}),
-        ],
+        "query_name", ["runs_jobs_detail", "runs_jobs_detail_aggregation", "runs_jobs_detail_breakdowns"]
     )
-    def test_reversed_window_is_rejected_before_reading(
+    def test_invalid_window_is_rejected_before_reading(
         self,
         handler: HandlerNamedQuery,
         mock_reader: MagicMock,
         caplog: pytest.LogCaptureFixture,
         query_name: str,
-        body: dict[str, int],
     ) -> None:
-        """Reject reversed explicit or defaulted bounds before every named-query reader."""
+        """Apply shared window validation before every named-query reader."""
         with caplog.at_level(logging.WARNING, logger="src.utils.utils"):
-            response = handler.handle_request(_make_event(query_name=query_name, body=body))
+            response = handler.handle_request(
+                _make_event(
+                    query_name=query_name,
+                    body={"timestamp_end": NOW_MS - POSTGRES_DEFAULT_WINDOW_MS - 1},
+                )
+            )
 
         assert 400 == response["statusCode"]
-        assert {
-            "success": False,
-            "statusCode": 400,
-            "errors": [
-                {
-                    "type": "validation",
-                    "message": "Field 'timestamp_start' must be less than or equal to 'timestamp_end'.",
-                }
-            ],
-        } == json.loads(response["body"])
-        mock_reader.read_jobs_detail.assert_not_called()
-        mock_reader.read_aggregations.assert_not_called()
-        mock_reader.read_breakdowns.assert_not_called()
+        assert "validation" == json.loads(response["body"])["errors"][0]["type"]
+        assert [] == mock_reader.mock_calls
         assert ["Request rejected: timestamp_start exceeds timestamp_end."] == [
             record.getMessage() for record in caplog.records
         ]
-        assert body.get("timestamp_start", NOW_MS - POSTGRES_DEFAULT_WINDOW_MS) == caplog.records[0].timestamp_start
-        assert body["timestamp_end"] == caplog.records[0].timestamp_end
-
-    def test_future_start_without_end_is_rejected(
-        self, handler: HandlerNamedQuery, mock_reader: MagicMock, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """Reject a supplied start beyond the default end."""
-        with caplog.at_level(logging.WARNING, logger="src.utils.utils"):
-            response = handler.handle_request(_make_event(body={"timestamp_start": NOW_MS + 1}))
-
-        assert 400 == response["statusCode"]
-        assert [] == mock_reader.mock_calls
-        assert 1 == len(caplog.records)
-        assert NOW_MS + 1 == caplog.records[0].timestamp_start
-        assert NOW_MS == caplog.records[0].timestamp_end
 
     def test_unknown_topic_returns_404(self, handler: HandlerNamedQuery, mock_reader: MagicMock) -> None:
         """Reject an unknown topic before parsing the body or reading."""
@@ -351,13 +300,6 @@ class TestHandlerNamedQueryValidation:
 
         assert 400 == response["statusCode"]
 
-    @pytest.mark.parametrize("field, value", [("timestamp_start", "bad"), ("timestamp_end", True)])
-    def test_invalid_timestamp_returns_400(self, handler: HandlerNamedQuery, field: str, value: Any) -> None:
-        """Reject noninteger timestamps, including booleans."""
-        response = handler.handle_request(_make_event(body={field: value}))
-
-        assert 400 == response["statusCode"]
-
     @pytest.mark.parametrize("body", [{"cursor": "bad"}, {"cursor": True}])
     def test_invalid_cursor_returns_400(self, handler: HandlerNamedQuery, body: dict[str, Any]) -> None:
         """Test that noninteger and boolean cursors return 400."""
@@ -419,7 +361,7 @@ class TestHandlerNamedQueryValidation:
             (
                 "runs_jobs_detail_aggregation",
                 {"timestamp_start": "bad", "cursor": None},
-                "Field 'timestamp_start' must be an integer.",
+                "Field 'timestamp_start' must be an integer (epoch ms).",
             ),
         ],
     )
@@ -433,7 +375,7 @@ class TestHandlerNamedQueryValidation:
         expected_message: str,
     ) -> None:
         """Validate shared fields before pagination for every query."""
-        with caplog.at_level(logging.WARNING, logger="src.handlers.handler_named_query"):
+        with caplog.at_level(logging.WARNING):
             response = handler.handle_request(_make_event(query_name=query_name, body=body))
 
         assert 400 == response["statusCode"]

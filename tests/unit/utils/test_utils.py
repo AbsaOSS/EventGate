@@ -16,14 +16,26 @@
 
 import json
 import logging
+from typing import Any
 
 import pytest
+from pytest_mock import MockerFixture
 
+from src.utils.constants import POSTGRES_DEFAULT_WINDOW_MS
 from src.utils.observability import CORRELATION_ID_RESPONSE_HEADER, bind_request_context
 from src.utils.observability import logger as powertools_logger
-from src.utils.utils import build_aggregations_response, build_error_response, dispatch_request, resolve_request_topic
+from src.utils.utils import (
+    RequestValidationError,
+    build_aggregations_response,
+    build_error_response,
+    dispatch_request,
+    resolve_request_topic,
+    resolve_request_window,
+)
 
 logger = logging.getLogger(__name__)
+
+NOW_MS = 2_000_000_000_000
 
 
 def make_event(resource="/health", method="GET", correlation_id="run-42"):
@@ -69,6 +81,117 @@ def test_build_aggregations_response_structure():
     assert 200 == body["statusCode"]
     assert {"total_runs": 10} == body["aggregations"]
     assert "data" not in body
+
+
+@pytest.mark.parametrize(
+    "timestamp_start, timestamp_end, expected_window, clock_calls",
+    [
+        (None, None, (NOW_MS - POSTGRES_DEFAULT_WINDOW_MS, NOW_MS), 1),
+        (0, None, (0, NOW_MS), 1),
+        (
+            None,
+            NOW_MS - POSTGRES_DEFAULT_WINDOW_MS,
+            (NOW_MS - POSTGRES_DEFAULT_WINDOW_MS, NOW_MS - POSTGRES_DEFAULT_WINDOW_MS),
+            1,
+        ),
+        (0, 1000, (0, 1000), 0),
+    ],
+)
+def test_resolve_request_window_defaults_missing_bounds(
+    mocker: MockerFixture,
+    timestamp_start: int | None,
+    timestamp_end: int | None,
+    expected_window: tuple[int, int],
+    clock_calls: int,
+) -> None:
+    """Default only missing bounds from a single clock sample."""
+    clock = mocker.patch("src.utils.utils.time.time", return_value=NOW_MS / 1000)
+
+    assert expected_window == resolve_request_window(timestamp_start, timestamp_end)
+    assert clock_calls == clock.call_count
+
+
+def test_resolve_request_window_accepts_equal_zero_bounds() -> None:
+    """Accept an inclusive window with equal bounds at the epoch."""
+    assert (0, 0) == resolve_request_window(0, 0)
+
+
+@pytest.mark.parametrize(
+    "timestamp_start, timestamp_end, invalid_field",
+    [
+        (True, 1000, "timestamp_start"),
+        (0, False, "timestamp_end"),
+        ("0", 1000, "timestamp_start"),
+        (0, 1000.0, "timestamp_end"),
+        ([], 1000, "timestamp_start"),
+    ],
+)
+def test_resolve_request_window_rejects_invalid_types(
+    caplog: pytest.LogCaptureFixture,
+    timestamp_start: Any,
+    timestamp_end: Any,
+    invalid_field: str,
+) -> None:
+    """Reject noninteger bounds with one field-specific validation warning."""
+    with caplog.at_level(logging.WARNING, logger="src.utils.utils"):
+        with pytest.raises(RequestValidationError) as exc_info:
+            resolve_request_window(timestamp_start, timestamp_end)
+
+    response = exc_info.value.error_response
+    assert 400 == response["statusCode"]
+    assert {
+        "success": False,
+        "statusCode": 400,
+        "errors": [{"type": "validation", "message": f"Field '{invalid_field}' must be an integer (epoch ms)."}],
+    } == json.loads(response["body"])
+    assert ["Request rejected: timestamp field must be an integer."] == [
+        record.getMessage() for record in caplog.records
+    ]
+    assert invalid_field == caplog.records[0].field
+
+
+@pytest.mark.parametrize(
+    "timestamp_start, timestamp_end, expected_window",
+    [
+        (2000, 1000, (2000, 1000)),
+        (
+            None,
+            NOW_MS - POSTGRES_DEFAULT_WINDOW_MS - 1,
+            (NOW_MS - POSTGRES_DEFAULT_WINDOW_MS, NOW_MS - POSTGRES_DEFAULT_WINDOW_MS - 1),
+        ),
+        (NOW_MS + 1, None, (NOW_MS + 1, NOW_MS)),
+    ],
+)
+def test_resolve_request_window_rejects_reversed_resolved_bounds(
+    mocker: MockerFixture,
+    caplog: pytest.LogCaptureFixture,
+    timestamp_start: int | None,
+    timestamp_end: int | None,
+    expected_window: tuple[int, int],
+) -> None:
+    """Reject a reversed window after applying any missing-bound defaults."""
+    mocker.patch("src.utils.utils.time.time", return_value=NOW_MS / 1000)
+
+    with caplog.at_level(logging.WARNING, logger="src.utils.utils"):
+        with pytest.raises(RequestValidationError) as exc_info:
+            resolve_request_window(timestamp_start, timestamp_end)
+
+    response = exc_info.value.error_response
+    assert 400 == response["statusCode"]
+    assert {
+        "success": False,
+        "statusCode": 400,
+        "errors": [
+            {
+                "type": "validation",
+                "message": "Field 'timestamp_start' must be less than or equal to 'timestamp_end'.",
+            }
+        ],
+    } == json.loads(response["body"])
+    assert ["Request rejected: timestamp_start exceeds timestamp_end."] == [
+        record.getMessage() for record in caplog.records
+    ]
+    assert expected_window == (caplog.records[0].timestamp_start, caplog.records[0].timestamp_end)
 
 
 ## resolve_request_topic()

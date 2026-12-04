@@ -22,7 +22,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.readers.reader_postgres import ReaderPostgres
-from src.utils.constants import POSTGRES_DEFAULT_WINDOW_MS
 from src.writers.writer import HealthCheckError
 import src.utils.postgres_base as pb
 
@@ -172,14 +171,13 @@ class TestReadStats:
         with (
             patch("boto3.Session") as mock_session,
             patch.object(pb, "psycopg2") as mock_pg,
-            patch("src.readers.reader_postgres.time.time", return_value=2_000_000_000),
         ):
             mock_client = MagicMock()
             mock_client.get_secret_value.return_value = {"SecretString": json.dumps(pg_secret)}
             mock_session.return_value.client.return_value = mock_client
             mock_pg.connect.return_value = mock_conn
 
-            result_rows, pagination = reader.read_stats(limit=50)
+            result_rows, pagination = reader.read_stats(0, 1000, limit=50)
             params = mock_conn.cursor.return_value.__enter__.return_value.execute.call_args.args[1]
 
         assert 2 == len(result_rows)
@@ -188,10 +186,7 @@ class TestReadStats:
         assert "run_status" in result_rows[0]
         assert False is pagination["has_more"]
         assert 50 == pagination["limit"]
-        assert (2_000_000_000_000 - POSTGRES_DEFAULT_WINDOW_MS, 2_000_000_000_000) == (
-            params["ts_start"],
-            params["ts_end"],
-        )
+        assert (0, 1000) == (params["ts_start"], params["ts_end"])
         assert {"cursor_id": None, "source_app": None, "tenant_id": None} == {
             key: params[key] for key in ("cursor_id", "source_app", "tenant_id")
         }
@@ -214,7 +209,7 @@ class TestReadStats:
             mock_session.return_value.client.return_value = mock_client
             mock_pg.connect.return_value = mock_conn
 
-            result_rows, pagination = reader.read_stats(limit=2)
+            result_rows, pagination = reader.read_stats(0, 1000, limit=2)
 
         assert 2 == len(result_rows)
         assert True is pagination["has_more"]
@@ -227,7 +222,7 @@ class TestReadStats:
         reader = ReaderPostgres()
 
         with pytest.raises(RuntimeError, match="config missing"):
-            reader.read_stats()
+            reader.read_stats(0, 1000)
 
     def test_missing_connection_field_raises_runtime_error(
         self, reader: ReaderPostgres, pg_secret: dict[str, Any]
@@ -242,7 +237,7 @@ class TestReadStats:
             pytest.raises(RuntimeError, match="PostgreSQL configuration error.*Missing PostgreSQL secret fields"),
         ):
             mock_session.return_value.client.return_value = mock_client
-            reader.read_stats()
+            reader.read_stats(0, 1000)
 
     def test_cursor_filters_by_internal_id(self, reader: ReaderPostgres, pg_secret: dict[str, Any]) -> None:
         """Test that the shared detail query receives the stats cursor."""
@@ -257,7 +252,7 @@ class TestReadStats:
             mock_session.return_value.client.return_value = mock_client
             mock_pg.connect.return_value = mock_conn
 
-            reader.read_stats(cursor=100, limit=10)
+            reader.read_stats(0, 1000, cursor=100, limit=10)
 
             executed_sql = mock_conn.cursor.return_value.__enter__.return_value.execute.call_args[0][0]
             executed_params = mock_conn.cursor.return_value.__enter__.return_value.execute.call_args[0][1]
@@ -399,12 +394,12 @@ class TestConnectionReuse:
             mock_session.return_value.client.return_value = mock_client
             mock_pg.connect.return_value = mock_conn
 
-            reader.read_stats(limit=10)
+            reader.read_stats(0, 1000, limit=10)
             assert 1 == mock_pg.connect.call_count
 
             mock_conn.closed = 2
 
-            reader.read_stats(limit=10)
+            reader.read_stats(0, 1000, limit=10)
             assert 2 == mock_pg.connect.call_count
 
     def test_retries_on_operational_error(self, reader: ReaderPostgres, pg_secret: dict[str, Any]) -> None:
@@ -424,7 +419,7 @@ class TestConnectionReuse:
             mock_session.return_value.client.return_value = mock_client
             mock_pg.connect.side_effect = [fail_conn, ok_conn]
 
-            rows, _pagination = reader.read_stats(limit=10)
+            rows, _pagination = reader.read_stats(0, 1000, limit=10)
 
         assert 2 == mock_pg.connect.call_count
         assert [] == rows
@@ -448,7 +443,7 @@ class TestConnectionReuse:
             mock_pg.connect.return_value = fail_conn
 
             with pytest.raises(RuntimeError, match="Database connection failed after"):
-                reader.read_stats(limit=10)
+                reader.read_stats(0, 1000, limit=10)
 
     def test_discards_connection_on_non_operational_error(
         self, reader: ReaderPostgres, pg_secret: dict[str, Any]
@@ -471,6 +466,6 @@ class TestConnectionReuse:
             mock_pg.connect.return_value = fail_conn
 
             with pytest.raises(RuntimeError, match="Database query error"):
-                reader.read_stats(limit=10)
+                reader.read_stats(0, 1000, limit=10)
 
         assert reader._connection is None

@@ -25,12 +25,13 @@ from typing import Any
 from src.readers.reader_postgres import QueryConfigurationError, ReaderPostgres
 from src.utils.constants import POSTGRES_DEFAULT_LIMIT, SUPPORTED_STATS_TOPICS
 from src.utils.utils import (
+    RequestValidationError,
     build_aggregations_response,
     build_breakdowns_response,
     build_error_response,
     build_success_response,
     resolve_request_topic,
-    validate_timestamp_order,
+    resolve_request_window,
 )
 
 logger = logging.getLogger(__name__)
@@ -40,8 +41,8 @@ logger = logging.getLogger(__name__)
 class QueryParams:
     """Validated parameters shared by named queries.
     Attributes:
-        timestamp_start: Start of time window in epoch milliseconds, or `None` for the default.
-        timestamp_end: End of time window in epoch milliseconds, or `None` for the default.
+        timestamp_start: Resolved start of time window in epoch milliseconds.
+        timestamp_end: Resolved end of time window in epoch milliseconds.
         source_app: Exact source application filter, or `None` for all applications.
         tenant_id: Exact raw tenant identifier filter, or `None` for all tenants.
         cursor: Last `internal_id` from previous page; used only by paginated queries.
@@ -66,14 +67,6 @@ class QueryRoute:
 
     paginated: bool
     execute: Callable[[QueryParams], dict[str, Any]]
-
-
-class RequestValidationError(Exception):
-    """Reject a request with a prebuilt error response."""
-
-    def __init__(self, error_response: dict[str, Any]) -> None:
-        super().__init__("Request validation failed.")
-        self.error_response = error_response
 
 
 class HandlerNamedQuery:
@@ -215,30 +208,6 @@ class HandlerNamedQuery:
         return isinstance(value, int) and not isinstance(value, bool)
 
     @staticmethod
-    def _validate_optional_int(parsed_body: dict[str, Any], field_name: str) -> None:
-        """Reject a present, non-null field that is not an integer."""
-        value = parsed_body.get(field_name)
-        if value is not None and not HandlerNamedQuery._is_int(value):
-            logger.warning("Request rejected: field must be an integer.", extra={"field": field_name})
-            raise RequestValidationError(
-                build_error_response(400, "validation", f"Field '{field_name}' must be an integer.")
-            )
-
-    @staticmethod
-    def _validate_window_and_filters(parsed_body: dict[str, Any]) -> tuple[int, int]:
-        """Resolve and validate the time window and string filters shared by all named queries."""
-        for field_name in ("timestamp_start", "timestamp_end"):
-            HandlerNamedQuery._validate_optional_int(parsed_body, field_name)
-
-        timestamp_start, timestamp_end = ReaderPostgres.resolve_window(
-            parsed_body.get("timestamp_start"), parsed_body.get("timestamp_end")
-        )
-        if error_response := validate_timestamp_order(timestamp_start, timestamp_end):
-            raise RequestValidationError(error_response)
-        HandlerNamedQuery._validate_filters(parsed_body)
-        return timestamp_start, timestamp_end
-
-    @staticmethod
     def _validate_event_body(body: str | None, paginated: bool) -> QueryParams:
         """Parse and validate the request body once.
         Args:
@@ -250,7 +219,10 @@ class HandlerNamedQuery:
             RequestValidationError: If the body is invalid; carries the `error_response` dict.
         """
         parsed_body = HandlerNamedQuery._parse_json_object(body)
-        timestamp_start, timestamp_end = HandlerNamedQuery._validate_window_and_filters(parsed_body)
+        timestamp_start, timestamp_end = resolve_request_window(
+            parsed_body.get("timestamp_start"), parsed_body.get("timestamp_end")
+        )
+        HandlerNamedQuery._validate_filters(parsed_body)
         HandlerNamedQuery._validate_pagination(parsed_body, paginated=paginated)
 
         return QueryParams(
@@ -281,7 +253,10 @@ class HandlerNamedQuery:
                 )
             return
 
-        HandlerNamedQuery._validate_optional_int(parsed_body, "cursor")
+        cursor = parsed_body.get("cursor")
+        if cursor is not None and not HandlerNamedQuery._is_int(cursor):
+            logger.warning("Request rejected: field must be an integer.", extra={"field": "cursor"})
+            raise RequestValidationError(build_error_response(400, "validation", "Field 'cursor' must be an integer."))
 
         limit = parsed_body.get("limit", POSTGRES_DEFAULT_LIMIT)
         if not HandlerNamedQuery._is_int(limit) or limit < 1:

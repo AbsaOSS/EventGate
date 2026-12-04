@@ -27,7 +27,6 @@ from pytest_mock import MockerFixture
 from src.handlers.handler_named_query import HandlerNamedQuery
 from src.readers.aggregation_models import AggregationsWindow, RunsJobsBreakdowns, SourceBreakdown, TenantBreakdown
 from src.readers.reader_postgres import QueryConfigurationError, ReaderPostgres
-from src.utils.constants import POSTGRES_DEFAULT_WINDOW_MS
 import src.utils.postgres_base as pb
 
 _DETAIL_DESCRIPTION = [
@@ -107,7 +106,7 @@ def test_sql_configuration_failure_raises_before_database_access(
     config = mocker.patch.object(reader, "_require_connection_config")
 
     with pytest.raises(QueryConfigurationError, match="SQL query configuration error"):
-        reader.read_jobs_detail()
+        reader.read_jobs_detail(0, 1000)
 
     config.assert_not_called()
 
@@ -286,7 +285,7 @@ class TestReadJobsDetail:
             mock_session.return_value.client.return_value = mock_client
             mock_pg.connect.return_value = mock_conn
 
-            reader.read_jobs_detail(cursor=cursor, limit=10, source_app="MixedApp", tenant_id="MixedTenant")
+            reader.read_jobs_detail(0, 1000, cursor=cursor, limit=10, source_app="MixedApp", tenant_id="MixedTenant")
 
             executed_sql = mock_conn.cursor.return_value.__enter__.return_value.execute.call_args[0][0]
             executed_params = mock_conn.cursor.return_value.__enter__.return_value.execute.call_args[0][1]
@@ -447,16 +446,6 @@ class TestReadBreakdowns:
         )
         connection.rollback.assert_called_once_with()
 
-    def test_uses_existing_default_window(self, reader: ReaderPostgres, mocker: MockerFixture) -> None:
-        mocker.patch.object(reader, "_require_connection_config")
-        execute = mocker.patch.object(reader, "_execute_with_retry", return_value=([], []))
-        mocker.patch("src.readers.reader_postgres.time.time", return_value=2_000_000_000)
-
-        result = reader.read_breakdowns()
-
-        assert AggregationsWindow(2_000_000_000_000 - POSTGRES_DEFAULT_WINDOW_MS, 2_000_000_000_000) == result.window
-        execute.assert_called_once()
-
     def test_query_error_is_preserved_when_rollback_fails(self, reader: ReaderPostgres, mocker: MockerFixture) -> None:
         connection = _make_mock_connection([], [])
         connection.cursor.return_value.__enter__.return_value.execute.side_effect = pb.PsycopgError("query failed")
@@ -466,7 +455,7 @@ class TestReadBreakdowns:
         mocker.patch.object(reader, "_get_connection", return_value=connection)
 
         with pytest.raises(RuntimeError, match="Database breakdown query error: query failed"):
-            reader.read_breakdowns()
+            reader.read_breakdowns(0, 1000)
 
         connection.rollback.assert_called_once_with()
         assert reader._connection is None

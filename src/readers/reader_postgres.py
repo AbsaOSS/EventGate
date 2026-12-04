@@ -43,7 +43,6 @@ from src.readers.aggregation_models import (
 from src.utils.constants import (
     AGGREGATION_BUCKET_THRESHOLD_MS,
     POSTGRES_DEFAULT_LIMIT,
-    POSTGRES_DEFAULT_WINDOW_MS,
     POSTGRES_MAX_LIMIT,
     POSTGRES_STATEMENT_TIMEOUT_MS,
     REQUIRED_CONNECTION_FIELDS,
@@ -125,17 +124,15 @@ class ReaderPostgres(PostgresBase):
 
     def read_stats(
         self,
-        timestamp_start: int | None = None,
-        timestamp_end: int | None = None,
+        timestamp_start: int,
+        timestamp_end: int,
         cursor: int | None = None,
         limit: int = POSTGRES_DEFAULT_LIMIT,
     ) -> tuple[list[QueryRow], Pagination]:
         """Query run/job statistics with keyset pagination.
         Args:
-            timestamp_start: Start of time window in epoch milliseconds.
-                Defaults to *now - 7 days*.
-            timestamp_end: End of time window in epoch milliseconds.
-                Defaults to *now*.
+            timestamp_start: Resolved inclusive start of time window in epoch milliseconds.
+            timestamp_end: Resolved inclusive end of time window in epoch milliseconds.
             cursor: Last `internal_id` from previous page (keyset pagination).
             limit: Maximum number of rows per page.
         Returns:
@@ -148,15 +145,16 @@ class ReaderPostgres(PostgresBase):
         self._require_connection_config()
 
         limit = max(1, min(limit, POSTGRES_MAX_LIMIT))
-        ts_start, ts_end = self.resolve_window(timestamp_start, timestamp_end)
 
         started_at = time.perf_counter()
         logger.debug(
             "Running stats query.",
-            extra={"ts_start": ts_start, "ts_end": ts_end, "cursor": cursor, "limit": limit},
+            extra={"ts_start": timestamp_start, "ts_end": timestamp_end, "cursor": cursor, "limit": limit},
         )
         col_names, raw_rows = self._execute_read(
-            lambda conn: self._run_jobs_detail_query(conn, queries.jobs_detail, ts_start, ts_end, cursor, limit),
+            lambda conn: self._run_jobs_detail_query(
+                conn, queries.jobs_detail, timestamp_start, timestamp_end, cursor, limit
+            ),
             "Database query error",
         )
 
@@ -175,8 +173,8 @@ class ReaderPostgres(PostgresBase):
 
     def read_jobs_detail(
         self,
-        timestamp_start: int | None = None,
-        timestamp_end: int | None = None,
+        timestamp_start: int,
+        timestamp_end: int,
         cursor: int | None = None,
         limit: int = POSTGRES_DEFAULT_LIMIT,
         source_app: str | None = None,
@@ -184,8 +182,8 @@ class ReaderPostgres(PostgresBase):
     ) -> tuple[list[QueryRow], Pagination]:
         """Read run/job details with keyset pagination and optional filters.
         Args:
-            timestamp_start: Start of time window in epoch milliseconds (default to *now - 7 days*).
-            timestamp_end: End of time window in epoch milliseconds (default to *now*).
+            timestamp_start: Resolved inclusive start of time window in epoch milliseconds.
+            timestamp_end: Resolved inclusive end of time window in epoch milliseconds.
             cursor: Last `internal_id` from previous page (keyset pagination).
             limit: Maximum number of rows per page.
             source_app: Exact source application filter, or `None` for all applications.
@@ -200,11 +198,10 @@ class ReaderPostgres(PostgresBase):
         self._require_connection_config()
 
         limit = max(1, min(limit, POSTGRES_MAX_LIMIT))
-        ts_start, ts_end = self.resolve_window(timestamp_start, timestamp_end)
 
         col_names, raw_rows = self._execute_read(
             lambda conn: self._run_jobs_detail_query(
-                conn, queries.jobs_detail, ts_start, ts_end, cursor, limit, source_app, tenant_id
+                conn, queries.jobs_detail, timestamp_start, timestamp_end, cursor, limit, source_app, tenant_id
             ),
             "Database query error",
         )
@@ -289,34 +286,17 @@ class ReaderPostgres(PostgresBase):
             self._close_connection()
             raise RuntimeError(f"{error_label}: {exc}") from exc
 
-    @staticmethod
-    def resolve_window(timestamp_start: int | None, timestamp_end: int | None) -> tuple[int, int]:
-        """Apply the default window (*now - 7 days* to *now*) to missing epoch-millisecond bounds.
-        Args:
-            timestamp_start: Explicit start bound, or `None` for *now - 7 days*.
-            timestamp_end: Explicit end bound, or `None` for *now*.
-        Returns:
-            Concrete bounds, sampling the clock once only if a bound is missing.
-        """
-        if timestamp_start is not None and timestamp_end is not None:
-            return timestamp_start, timestamp_end
-
-        now_ms = int(time.time() * 1000)
-        ts_start = timestamp_start if timestamp_start is not None else (now_ms - POSTGRES_DEFAULT_WINDOW_MS)
-        ts_end = timestamp_end if timestamp_end is not None else now_ms
-        return ts_start, ts_end
-
     def read_aggregations(
         self,
-        timestamp_start: int | None = None,
-        timestamp_end: int | None = None,
+        timestamp_start: int,
+        timestamp_end: int,
         source_app: str | None = None,
         tenant_id: str | None = None,
     ) -> RunsJobsAggregations:
         """Read window-wide run/job aggregations and a bucketed timeline.
         Args:
-            timestamp_start: Start of time window in epoch milliseconds (default to *now - 7 days*).
-            timestamp_end: End of time window in epoch milliseconds (default to *now*).
+            timestamp_start: Resolved inclusive start of time window in epoch milliseconds.
+            timestamp_end: Resolved inclusive end of time window in epoch milliseconds.
             source_app: Exact source application filter, or `None` for all applications.
             tenant_id: Exact raw tenant identifier filter, or `None` for all tenants.
         Returns:
@@ -327,17 +307,15 @@ class ReaderPostgres(PostgresBase):
         queries = self._queries
         self._require_connection_config()
 
-        ts_start, ts_end = self.resolve_window(timestamp_start, timestamp_end)
-
-        window_ms = ts_end - ts_start
+        window_ms = timestamp_end - timestamp_start
         bucket = TIMELINE_BUCKET_HOUR if window_ms <= AGGREGATION_BUCKET_THRESHOLD_MS else TIMELINE_BUCKET_DAY
         summary_row, timeline_rows = self._execute_read(
             lambda conn: self._run_aggregation_queries(
                 conn,
                 queries.aggregation_summary,
                 queries.aggregation_timeline,
-                ts_start,
-                ts_end,
+                timestamp_start,
+                timestamp_end,
                 source_app,
                 tenant_id,
                 bucket,
@@ -345,7 +323,7 @@ class ReaderPostgres(PostgresBase):
             "Database aggregation query error",
         )
 
-        aggregations = self._build_aggregations(ts_start, ts_end, bucket, summary_row, timeline_rows)
+        aggregations = self._build_aggregations(timestamp_start, timestamp_end, bucket, summary_row, timeline_rows)
 
         logger.debug(
             "Aggregation query returned timeline buckets.",
@@ -355,15 +333,15 @@ class ReaderPostgres(PostgresBase):
 
     def read_breakdowns(
         self,
-        timestamp_start: int | None = None,
-        timestamp_end: int | None = None,
+        timestamp_start: int,
+        timestamp_end: int,
         source_app: str | None = None,
         tenant_id: str | None = None,
     ) -> RunsJobsBreakdowns:
         """Read complete tenant/source job-row distributions for the selected window.
         Args:
-            timestamp_start: Inclusive parent-run start in epoch milliseconds, default *now - 7 days*.
-            timestamp_end: Inclusive end bound on parent-run start in epoch milliseconds, default *now*.
+            timestamp_start: Resolved inclusive parent-run start in epoch milliseconds.
+            timestamp_end: Resolved inclusive end bound on parent-run start in epoch milliseconds.
             source_app: Exact source application filter, or `None` for all applications.
             tenant_id: Exact raw tenant identifier filter, or `None` for all tenants.
         Returns:
@@ -373,8 +351,12 @@ class ReaderPostgres(PostgresBase):
         """
         queries = self._queries
         self._require_connection_config()
-        ts_start, ts_end = self.resolve_window(timestamp_start, timestamp_end)
-        params = {"ts_start": ts_start, "ts_end": ts_end, "source_app": source_app, "tenant_id": tenant_id}
+        params = {
+            "ts_start": timestamp_start,
+            "ts_end": timestamp_end,
+            "source_app": source_app,
+            "tenant_id": tenant_id,
+        }
 
         columns, raw_rows = self._execute_read(
             lambda conn: self._run_query(conn, queries.breakdowns, params), "Database breakdown query error"
@@ -395,7 +377,7 @@ class ReaderPostgres(PostgresBase):
             extra={"query_name": "runs_jobs_detail_breakdowns", "group_count": len(raw_rows)},
         )
         return RunsJobsBreakdowns(
-            window=AggregationsWindow(timestamp_start=ts_start, timestamp_end=ts_end),
+            window=AggregationsWindow(timestamp_start=timestamp_start, timestamp_end=timestamp_end),
             by_tenant=by_tenant,
             by_source=by_source,
         )
