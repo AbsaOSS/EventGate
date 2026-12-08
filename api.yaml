@@ -362,6 +362,12 @@ paths:
               anyOf:
                 - $ref: '#/components/schemas/RunsJobsDetailQueryBody'
                 - $ref: '#/components/schemas/RunsJobsDetailAggregationQueryBody'
+            example:
+              timestamp_start: 1704067200000
+              timestamp_end: 1704153600000
+              source_app: app_a
+              tenant_id: tenant_a
+              status: failed
       responses:
         '200':
           description: >
@@ -421,7 +427,7 @@ components:
       type: object
       description: >
         Request body for the paginated `runs_jobs_detail` named query.
-        source_app and tenant_id are optional exact, case-sensitive filters combined with AND.
+        source_app, tenant_id, and status are optional exact, case-sensitive filters combined with AND.
         Omitted or null filters mean all values. Filters do not enforce authorization.
       properties:
         timestamp_start:
@@ -434,6 +440,19 @@ components:
           nullable: true
           description: End of time window in epoch milliseconds (default now)
           example: 1706745600000
+        source_app:
+          type: string
+          nullable: true
+          description: Source application filter. Omitted or null means all applications
+        tenant_id:
+          type: string
+          nullable: true
+          description: Tenant identifier filter. Omitted or null means all tenants
+        status:
+          type: string
+          nullable: true
+          enum: [succeeded, failed, killed, skipped, null]
+          description: Raw job status filter. Omitted or null means all statuses
         cursor:
           type: integer
           nullable: true
@@ -444,24 +463,17 @@ components:
           maximum: 1000
           default: 50
           description: Maximum number of records per page
-        source_app:
-          type: string
-          nullable: true
-          description: Source application filter. Omitted or null means all applications
-        tenant_id:
-          type: string
-          nullable: true
-          description: Tenant identifier filter. Omitted or null means all tenants
     RunsJobsDetailAggregationQueryBody:
       type: object
       description: >
         Request body for the window-wide `runs_jobs_detail_aggregation` and
         `runs_jobs_detail_breakdowns` named queries.
         `cursor`/`limit` are not accepted here (400 if present) since this query is not paginated.
-        source_app and tenant_id are optional exact, case-sensitive filters combined with AND.
+        source_app, tenant_id, and status are optional exact, case-sensitive filters combined with AND.
         Omitted or null filters mean all values. Filters do not enforce authorization.
         Bounds are inclusive and apply to the parent run's timestamp_start, not job timestamps.
-        Both filters apply before both breakdown groupings; these are not self-excluding facets.
+        All filters apply before every summary metric, timeline bucket, and both breakdown groupings;
+        these are not self-excluding facets. The success-rate formula remains succeeded / total_runs * 100.
       properties:
         timestamp_start:
           type: integer
@@ -481,6 +493,11 @@ components:
           type: string
           nullable: true
           description: Tenant identifier filter. Omitted or null means all tenants
+        status:
+          type: string
+          nullable: true
+          enum: [succeeded, failed, killed, skipped, null]
+          description: Raw job status filter. Omitted or null means all statuses
     RunsJobsDetailResponse:
       type: object
       properties:

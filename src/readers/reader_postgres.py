@@ -153,7 +153,7 @@ class ReaderPostgres(PostgresBase):
         )
         col_names, raw_rows = self._execute_read(
             lambda conn: self._run_jobs_detail_query(
-                conn, queries.jobs_detail, timestamp_start, timestamp_end, cursor, limit
+                conn, queries.jobs_detail, timestamp_start, timestamp_end, cursor=cursor, limit=limit
             ),
             "Database query error",
         )
@@ -175,19 +175,21 @@ class ReaderPostgres(PostgresBase):
         self,
         timestamp_start: int,
         timestamp_end: int,
-        cursor: int | None = None,
-        limit: int = POSTGRES_DEFAULT_LIMIT,
         source_app: str | None = None,
         tenant_id: str | None = None,
+        status: str | None = None,
+        cursor: int | None = None,
+        limit: int = POSTGRES_DEFAULT_LIMIT,
     ) -> tuple[list[QueryRow], Pagination]:
         """Read run/job details with keyset pagination and optional filters.
         Args:
             timestamp_start: Resolved inclusive start of time window in epoch milliseconds.
             timestamp_end: Resolved inclusive end of time window in epoch milliseconds.
-            cursor: Last `internal_id` from previous page (keyset pagination).
-            limit: Maximum number of rows per page.
             source_app: Exact source application filter, or `None` for all applications.
             tenant_id: Exact raw tenant identifier filter, or `None` for all tenants.
+            status: Exact raw job status filter, or `None` for all statuses.
+            cursor: Last `internal_id` from previous page (keyset pagination).
+            limit: Maximum number of rows per page.
         Returns:
             Tuple of (rows, pagination), where each row is a dict with raw and
             computed columns and pagination contains cursor info.
@@ -201,7 +203,15 @@ class ReaderPostgres(PostgresBase):
 
         col_names, raw_rows = self._execute_read(
             lambda conn: self._run_jobs_detail_query(
-                conn, queries.jobs_detail, timestamp_start, timestamp_end, cursor, limit, source_app, tenant_id
+                conn,
+                queries.jobs_detail,
+                timestamp_start,
+                timestamp_end,
+                source_app,
+                tenant_id,
+                status,
+                cursor,
+                limit,
             ),
             "Database query error",
         )
@@ -220,19 +230,21 @@ class ReaderPostgres(PostgresBase):
         sql: str,
         ts_start: int,
         ts_end: int,
-        cursor: int | None,
-        limit: int,
         source_app: str | None = None,
         tenant_id: str | None = None,
+        status: str | None = None,
+        cursor: int | None = None,
+        limit: int = POSTGRES_DEFAULT_LIMIT,
     ) -> RawQueryResult:
         """Execute the shared stats/detail SQL with all optional parameters."""
         params: dict[str, Any] = {
             "ts_start": ts_start,
             "ts_end": ts_end,
-            "lim": limit + 1,
-            "cursor_id": cursor,
             "source_app": source_app,
             "tenant_id": tenant_id,
+            "status": status,
+            "cursor_id": cursor,
+            "lim": limit + 1,
         }
         return self._run_query(connection, sql, params)
 
@@ -292,6 +304,7 @@ class ReaderPostgres(PostgresBase):
         timestamp_end: int,
         source_app: str | None = None,
         tenant_id: str | None = None,
+        status: str | None = None,
     ) -> RunsJobsAggregations:
         """Read window-wide run/job aggregations and a bucketed timeline.
         Args:
@@ -299,6 +312,7 @@ class ReaderPostgres(PostgresBase):
             timestamp_end: Resolved inclusive end of time window in epoch milliseconds.
             source_app: Exact source application filter, or `None` for all applications.
             tenant_id: Exact raw tenant identifier filter, or `None` for all tenants.
+            status: Exact raw job status filter, or `None` for all statuses.
         Returns:
             `RunsJobsAggregations` with window-wide totals, success rate, and a bucketed timeline.
         Raises:
@@ -318,6 +332,7 @@ class ReaderPostgres(PostgresBase):
                 timestamp_end,
                 source_app,
                 tenant_id,
+                status,
                 bucket,
             ),
             "Database aggregation query error",
@@ -337,6 +352,7 @@ class ReaderPostgres(PostgresBase):
         timestamp_end: int,
         source_app: str | None = None,
         tenant_id: str | None = None,
+        status: str | None = None,
     ) -> RunsJobsBreakdowns:
         """Read complete tenant/source job-row distributions for the selected window.
         Args:
@@ -344,6 +360,7 @@ class ReaderPostgres(PostgresBase):
             timestamp_end: Resolved inclusive end bound on parent-run start in epoch milliseconds.
             source_app: Exact source application filter, or `None` for all applications.
             tenant_id: Exact raw tenant identifier filter, or `None` for all tenants.
+            status: Exact raw job status filter, or `None` for all statuses.
         Returns:
             Both distributions, ordered by identifier, with the resolved window.
         Raises:
@@ -356,6 +373,7 @@ class ReaderPostgres(PostgresBase):
             "ts_end": timestamp_end,
             "source_app": source_app,
             "tenant_id": tenant_id,
+            "status": status,
         }
 
         columns, raw_rows = self._execute_read(
@@ -391,6 +409,7 @@ class ReaderPostgres(PostgresBase):
         ts_end: int,
         source_app: str | None,
         tenant_id: str | None,
+        status: str | None,
         bucket: str,
     ) -> AggregationQueryResult:
         """Execute summary and timeline queries within one read-only snapshot."""
@@ -399,6 +418,7 @@ class ReaderPostgres(PostgresBase):
             "ts_end": ts_end,
             "source_app": source_app,
             "tenant_id": tenant_id,
+            "status": status,
         }
         with self._read_cursor(connection) as db_cursor:
             db_cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")

@@ -187,8 +187,8 @@ class TestReadStats:
         assert False is pagination["has_more"]
         assert 50 == pagination["limit"]
         assert (0, 1000) == (params["ts_start"], params["ts_end"])
-        assert {"cursor_id": None, "source_app": None, "tenant_id": None} == {
-            key: params[key] for key in ("cursor_id", "source_app", "tenant_id")
+        assert {"source_app": None, "tenant_id": None, "status": None, "cursor_id": None} == {
+            key: params[key] for key in ("source_app", "tenant_id", "status", "cursor_id")
         }
 
     def test_has_more_when_extra_row_returned(self, reader: ReaderPostgres, pg_secret: dict[str, Any]) -> None:

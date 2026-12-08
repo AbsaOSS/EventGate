@@ -120,10 +120,11 @@ class TestHandlerNamedQuerySuccess:
         mock_reader.read_jobs_detail.assert_called_once_with(
             timestamp_start=1000,
             timestamp_end=2000,
-            cursor=42,
-            limit=25,
             source_app=None,
             tenant_id=None,
+            status=None,
+            cursor=42,
+            limit=25,
         )
         mock_reader.read_aggregations.assert_not_called()
         mock_reader.read_breakdowns.assert_not_called()
@@ -135,10 +136,10 @@ class TestHandlerNamedQueryValidation:
     @pytest.mark.parametrize(
         "query_name", ["runs_jobs_detail", "runs_jobs_detail_aggregation", "runs_jobs_detail_breakdowns"]
     )
-    def test_both_filters_and_their_defaults_are_forwarded(
+    def test_filters_and_their_defaults_are_forwarded(
         self, handler: HandlerNamedQuery, mock_reader: MagicMock, query_name: str
     ) -> None:
-        filters = {"source_app": "MixedApp", "tenant_id": "MixedTenant"}
+        filters = {"source_app": "MixedApp", "tenant_id": "MixedTenant", "status": "failed"}
         window = {"timestamp_start": 1000, "timestamp_end": 2000}
         response = handler.handle_request(_make_event(query_name=query_name, body={**window, **filters}))
 
@@ -154,12 +155,37 @@ class TestHandlerNamedQueryValidation:
         response = handler.handle_request(_make_event(query_name=query_name))
 
         assert 200 == response["statusCode"]
-        assert {"source_app": None, "tenant_id": None} == {field: read.call_args.kwargs[field] for field in filters}
+        assert dict.fromkeys(filters) == {field: read.call_args.kwargs[field] for field in filters}
+
+        response = handler.handle_request(_make_event(query_name=query_name, body=dict.fromkeys(filters)))
+
+        assert 200 == response["statusCode"]
+        assert dict.fromkeys(filters) == {field: read.call_args.kwargs[field] for field in filters}
+
+    @pytest.mark.parametrize("status", ["running", "", "FAILED", " failed ", "timeout"])
+    def test_unsupported_status_is_rejected_before_reading(
+        self,
+        handler: HandlerNamedQuery,
+        mock_reader: MagicMock,
+        caplog: pytest.LogCaptureFixture,
+        status: str,
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger="src.handlers.handler_named_query"):
+            response = handler.handle_request(_make_event(body={"status": status}))
+
+        assert 400 == response["statusCode"]
+        body = json.loads(response["body"])
+        assert False is body["success"]
+        assert "validation" == body["errors"][0]["type"]
+        assert "Field 'status' must be one of: succeeded, failed, killed, skipped." == body["errors"][0]["message"]
+        assert [] == mock_reader.mock_calls
+        assert ["Request rejected: job status is not supported."] == [record.getMessage() for record in caplog.records]
+        assert "status" == caplog.records[0].field
 
     @pytest.mark.parametrize(
         "query_name", ["runs_jobs_detail", "runs_jobs_detail_aggregation", "runs_jobs_detail_breakdowns"]
     )
-    @pytest.mark.parametrize("field_name", ["source_app", "tenant_id"])
+    @pytest.mark.parametrize("field_name", ["source_app", "tenant_id", "status"])
     @pytest.mark.parametrize("value", [123])
     def test_invalid_filter_is_rejected_before_reading(
         self,
@@ -460,6 +486,7 @@ class TestHandlerAggregationQuery:
             timestamp_end=NOW_MS,
             source_app=None,
             tenant_id=None,
+            status=None,
         )
         mock_reader.read_jobs_detail.assert_not_called()
         mock_reader.read_breakdowns.assert_not_called()
@@ -509,6 +536,7 @@ class TestHandlerBreakdownQuery:
             timestamp_end=NOW_MS,
             source_app=None,
             tenant_id=None,
+            status=None,
         )
         mock_reader.read_jobs_detail.assert_not_called()
         mock_reader.read_aggregations.assert_not_called()
