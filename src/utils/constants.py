@@ -43,6 +43,7 @@ POSTGRES_WRITE_TOPICS: frozenset[str] = frozenset({TOPIC_RUNS, TOPIC_DLCHANGE, T
 SUPPORTED_STATS_TOPICS: frozenset[str] = frozenset({TOPIC_RUNS})
 
 # Named query aggregations
+RUNS_JOB_STATUSES: tuple[str, ...] = ("succeeded", "failed", "killed", "skipped")
 AGGREGATION_BUCKET_THRESHOLD_MS = 7 * 24 * 60 * 60 * 1000  # 7 days in milliseconds
 TIMELINE_BUCKET_HOUR = "hour"
 TIMELINE_BUCKET_DAY = "day"

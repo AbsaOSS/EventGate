@@ -267,6 +267,7 @@ class TestReadJobsDetail:
         assert False is pagination["has_more"]
         assert executed_params["source_app"] is None
         assert executed_params["tenant_id"] is None
+        assert executed_params["status"] is None
         assert (0, 1000) == (executed_params["ts_start"], executed_params["ts_end"])
 
     @pytest.mark.parametrize("cursor", [None, 0])
@@ -285,7 +286,9 @@ class TestReadJobsDetail:
             mock_session.return_value.client.return_value = mock_client
             mock_pg.connect.return_value = mock_conn
 
-            reader.read_jobs_detail(0, 1000, cursor=cursor, limit=10, source_app="MixedApp", tenant_id="MixedTenant")
+            reader.read_jobs_detail(
+                0, 1000, source_app="MixedApp", tenant_id="MixedTenant", status="failed", cursor=cursor, limit=10
+            )
 
             executed_sql = mock_conn.cursor.return_value.__enter__.return_value.execute.call_args[0][0]
             executed_params = mock_conn.cursor.return_value.__enter__.return_value.execute.call_args[0][1]
@@ -294,6 +297,7 @@ class TestReadJobsDetail:
         assert cursor == executed_params["cursor_id"]
         assert "MixedApp" == executed_params["source_app"]
         assert "MixedTenant" == executed_params["tenant_id"]
+        assert "failed" == executed_params["status"]
 
 
 class TestReadAggregations:
@@ -389,6 +393,7 @@ class TestReadAggregations:
                 timestamp_end=window_ms,
                 source_app="MixedApp",
                 tenant_id="MixedTenant",
+                status="failed",
             )
 
             execute_calls = mock_conn.cursor.return_value.__enter__.return_value.execute.call_args_list
@@ -398,6 +403,7 @@ class TestReadAggregations:
         for call in execute_calls[1:]:
             assert "MixedApp" == call.args[1]["source_app"]
             assert "MixedTenant" == call.args[1]["tenant_id"]
+            assert "failed" == call.args[1]["status"]
 
     def test_timeline_error_rolls_back_the_shared_transaction(
         self, reader: ReaderPostgres, mocker: MockerFixture
@@ -429,7 +435,7 @@ class TestReadBreakdowns:
         mocker.patch.object(reader, "_require_connection_config")
         mocker.patch.object(reader, "_get_connection", return_value=connection)
 
-        result = reader.read_breakdowns(0, 1000, "App", "Tenant")
+        result = reader.read_breakdowns(0, 1000, source_app="App", tenant_id="Tenant", status="failed")
 
         assert (
             RunsJobsBreakdowns(
@@ -442,7 +448,7 @@ class TestReadBreakdowns:
         db_cursor = connection.cursor.return_value.__enter__.return_value
         db_cursor.execute.assert_called_once_with(
             reader._queries.breakdowns,
-            {"ts_start": 0, "ts_end": 1000, "source_app": "App", "tenant_id": "Tenant"},
+            {"ts_start": 0, "ts_end": 1000, "source_app": "App", "tenant_id": "Tenant", "status": "failed"},
         )
         connection.rollback.assert_called_once_with()
 

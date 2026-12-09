@@ -1,4 +1,4 @@
--- name: runs_jobs_detail(ts_start, ts_end, cursor_id, lim, source_app, tenant_id)
+-- name: runs_jobs_detail(ts_start, ts_end, source_app, tenant_id, status, cursor_id, lim)
 SELECT r.event_id, r.job_ref, r.tenant_id, r.source_app,
        r.source_app_version, r.environment,
        r.timestamp_start AS run_timestamp_start,
@@ -8,13 +8,14 @@ SELECT r.event_id, r.job_ref, r.tenant_id, r.source_app,
   FROM public_cps_za_runs_jobs j
  INNER JOIN public_cps_za_runs r ON j.event_id = r.event_id
  WHERE r.timestamp_start >= :ts_start AND r.timestamp_start <= :ts_end
-   AND (CAST(:cursor_id AS bigint) IS NULL OR j.internal_id < :cursor_id)
    AND (:source_app IS NULL OR r.source_app = :source_app)
    AND (:tenant_id IS NULL OR r.tenant_id = :tenant_id)
+   AND (:status IS NULL OR j.status = :status)
+   AND (CAST(:cursor_id AS bigint) IS NULL OR j.internal_id < :cursor_id)
  ORDER BY j.internal_id DESC
  LIMIT :lim;
 
--- name: runs_jobs_detail_aggregation_summary(ts_start, ts_end, source_app, tenant_id)
+-- name: runs_jobs_detail_aggregation_summary(ts_start, ts_end, source_app, tenant_id, status)
 -- Window-wide summary aggregates for runs_jobs_detail (job-row grain).
 SELECT COUNT(*) AS total_runs,
        COUNT(DISTINCT r.tenant_id) AS total_tenants,
@@ -29,9 +30,10 @@ SELECT COUNT(*) AS total_runs,
  INNER JOIN public_cps_za_runs r ON j.event_id = r.event_id
  WHERE r.timestamp_start >= :ts_start AND r.timestamp_start <= :ts_end
    AND (:source_app IS NULL OR r.source_app = :source_app)
-   AND (:tenant_id IS NULL OR r.tenant_id = :tenant_id);
+   AND (:tenant_id IS NULL OR r.tenant_id = :tenant_id)
+   AND (:status IS NULL OR j.status = :status);
 
--- name: runs_jobs_detail_aggregation_timeline(ts_start, ts_end, source_app, tenant_id, bucket)
+-- name: runs_jobs_detail_aggregation_timeline(ts_start, ts_end, source_app, tenant_id, status, bucket)
 -- UTC timeline buckets (non-empty buckets only), oldest first.
 SELECT (EXTRACT(EPOCH FROM date_trunc(:bucket, to_timestamp(r.timestamp_start / 1000.0), 'UTC')) * 1000)::bigint
            AS bucket_start,
@@ -45,10 +47,11 @@ SELECT (EXTRACT(EPOCH FROM date_trunc(:bucket, to_timestamp(r.timestamp_start / 
  WHERE r.timestamp_start >= :ts_start AND r.timestamp_start <= :ts_end
    AND (:source_app IS NULL OR r.source_app = :source_app)
    AND (:tenant_id IS NULL OR r.tenant_id = :tenant_id)
+   AND (:status IS NULL OR j.status = :status)
  GROUP BY bucket_start
  ORDER BY bucket_start ASC;
 
--- name: runs_jobs_detail_breakdowns(ts_start, ts_end, source_app, tenant_id)
+-- name: runs_jobs_detail_breakdowns(ts_start, ts_end, source_app, tenant_id, status)
 -- Complete breakdowns at the same job-row grain as runs_jobs_detail.
 SELECT GROUPING(r.tenant_id) AS is_source,
        (CASE WHEN GROUPING(r.tenant_id) = 0 THEN r.tenant_id ELSE r.source_app END) COLLATE "C" AS identifier,
@@ -62,5 +65,6 @@ SELECT GROUPING(r.tenant_id) AS is_source,
  WHERE r.timestamp_start >= :ts_start AND r.timestamp_start <= :ts_end
    AND (:source_app IS NULL OR r.source_app = :source_app)
    AND (:tenant_id IS NULL OR r.tenant_id = :tenant_id)
+   AND (:status IS NULL OR j.status = :status)
  GROUP BY GROUPING SETS ((r.tenant_id), (r.source_app))
  ORDER BY is_source ASC, identifier ASC;

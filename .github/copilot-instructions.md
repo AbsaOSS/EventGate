@@ -13,7 +13,7 @@ Structure
 - Named queries: `POST /stats/{topic}/query/{query_name}`; `HandlerNamedQuery._query_routes` explicitly exposes `runs_jobs_detail`, `runs_jobs_detail_aggregation`, and `runs_jobs_detail_breakdowns`
   - `src/readers/sql/runs.sql` contains four statements: detail, aggregation summary, parameterized timeline, and breakdowns
   - Stats and named detail share SQL with optional cursor/source/tenant filters, but retain their separate response formatters
-  - Aggregation and breakdown routes have no `cursor`/`limit`; all named routes accept optional exact-match `source_app`/`tenant_id` filters (`null` = no filter)
+  - Aggregation and breakdown routes have no `cursor`/`limit`; all named routes accept optional exact-match `source_app`/`tenant_id`/`status` filters (`null` = no filter)
   - SQL loading is lazy/cached through `ReaderQueries`; internal SQL statements never become public routes automatically
   - Add another topic-oriented SQL file only when another topic is supported
   - aiosql methods are dynamic: access with `getattr(queries, "name").sql`

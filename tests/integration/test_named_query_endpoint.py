@@ -169,7 +169,7 @@ def test_aggregation_uses_one_snapshot_during_intervening_insert(
 
 
 class TestNamedQueryFilters:
-    """Apply tenant and source filters to detail and aggregation queries."""
+    """Apply exact filters consistently to detail, aggregation, and breakdown queries."""
 
     @pytest.fixture(scope="class")
     def filter_events(self, eventgate_client: EventGateTestClient, valid_token: str) -> list[dict[str, Any]]:
@@ -185,14 +185,16 @@ class TestNamedQueryFilters:
         return events
 
     @pytest.mark.parametrize(
-        "filters, expected_indices, expected_failed",
+        "filters, expected_indices",
         [
             # Tenant-only: include both applications, but exclude tenant_b.
-            pytest.param({"tenant_id": "tenant_a"}, [0, 1, 2, 3, 4], 2, id="tenant"),
+            pytest.param({"tenant_id": "tenant_a"}, [0, 1, 2, 3, 4], id="tenant"),
             # Source-only: include both tenants, but exclude app_b.
-            pytest.param({"source_app": "app_a"}, [0, 1, 2, 3, 5], 2, id="source"),
+            pytest.param({"source_app": "app_a"}, [0, 1, 2, 3, 5], id="source"),
             # Combined: include only events matching both tenant_a and app_a.
-            pytest.param({"tenant_id": "tenant_a", "source_app": "app_a"}, [0, 1, 2, 3], 1, id="combined"),
+            pytest.param({"tenant_id": "tenant_a", "source_app": "app_a"}, [0, 1, 2, 3], id="combined"),
+            pytest.param({"status": "failed"}, [1, 4, 5], id="status"),
+            pytest.param({"source_app": "app_b", "status": "succeeded"}, [], id="no_status_matches"),
         ],
     )
     def test_exact_filters_and_their_intersection(
@@ -201,7 +203,6 @@ class TestNamedQueryFilters:
         filter_events: list[dict[str, Any]],
         filters: dict[str, str],
         expected_indices: list[int],
-        expected_failed: int,
     ) -> None:
         timestamp = filter_events[0]["timestamp_start"]
         body = {"timestamp_start": timestamp, "timestamp_end": timestamp, **filters}
@@ -216,7 +217,10 @@ class TestNamedQueryFilters:
 
         assert 200 == response["statusCode"]
         aggregations = json.loads(response["body"])["aggregations"]
-        counts = {"succeeded": 1, "failed": expected_failed, "killed": 1, "skipped": 1}
+        counts = {
+            status: sum(filter_events[index]["jobs"][0]["status"] == status for index in expected_indices)
+            for status in ("succeeded", "failed", "killed", "skipped")
+        }
         total = len(expected_indices)
         # Summary totals and all four status counts must describe the same filtered events.
         assert total == aggregations["total_runs"]
@@ -427,3 +431,63 @@ class TestNamedQueryPagination:
         first_page_ids = {row["internal_id"] for row in body1["data"]}
         second_page_ids = {row["internal_id"] for row in body2["data"]}
         assert first_page_ids.isdisjoint(second_page_ids)
+
+    def test_status_filter_pages_over_matching_jobs(
+        self, stats_client: EventStatsTestClient, eventgate_client: EventGateTestClient, valid_token: str
+    ) -> None:
+        """Filter before lookahead at job grain, independently of computed status."""
+        timestamp = int(datetime(2024, 9, 1, tzinfo=timezone.utc).timestamp() * 1000)
+        event = _post_job(
+            eventgate_client, valid_token, "failed", "Job timeout", "cq-status-pagination", timestamp, "status_tenant"
+        )
+        event["event_id"] = str(uuid.uuid4())
+        event["jobs"] = [
+            {
+                "catalog_id": f"db.schema.job_{index}",
+                "status": status,
+                "timestamp_start": timestamp + 1000,
+                "timestamp_end": timestamp + 1000 + duration,
+            }
+            for index, (status, duration) in enumerate(
+                [
+                    ("succeeded", 100_000),
+                    ("failed", 20_000),
+                    ("killed", 200_000),
+                    ("failed", 30_000),
+                    ("succeeded", 300_000),
+                ]
+            )
+        ]
+        assert 202 == eventgate_client.post_event("public.cps.za.runs", event, token=valid_token)["statusCode"]
+        window = {
+            "timestamp_start": timestamp,
+            "timestamp_end": timestamp,
+            "source_app": "cq-status-pagination",
+            "tenant_id": "status_tenant",
+        }
+        response = stats_client.post_named_query("public.cps.za.runs", _QUERY, window)
+        assert 200 == response["statusCode"]
+        unfiltered = json.loads(response["body"])["data"]
+        assert 6 == len(unfiltered)
+        expected_ids = [row["internal_id"] for row in unfiltered if row["status"] == "failed"]
+        filtered = {**window, "status": "failed"}
+
+        response = stats_client.post_named_query("public.cps.za.runs", _QUERY, {**filtered, "limit": 2})
+        assert 200 == response["statusCode"]
+        first = json.loads(response["body"])
+        assert 2 == len(first["data"])
+        assert {"cursor": first["data"][-1]["internal_id"], "has_more": True, "limit": 2} == first["pagination"]
+
+        response = stats_client.post_named_query(
+            "public.cps.za.runs", _QUERY, {**filtered, "limit": 2, "cursor": first["pagination"]["cursor"]}
+        )
+        assert 200 == response["statusCode"]
+        last = json.loads(response["body"])
+        assert 1 == len(last["data"])
+        assert {"cursor": None, "has_more": False, "limit": 2} == last["pagination"]
+        rows = first["data"] + last["data"]
+        assert expected_ids == [row["internal_id"] for row in rows]
+        assert 3 == len({row["internal_id"] for row in rows})
+        assert ["db.schema.job_3", "db.schema.job_1", "db.schema.table"] == [row["catalog_id"] for row in rows]
+        assert {"failed"} == {row["status"] for row in rows}
+        assert "timeout" == rows[-1]["run_status"]

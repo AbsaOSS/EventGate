@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from src.readers.reader_postgres import QueryConfigurationError, ReaderPostgres
-from src.utils.constants import POSTGRES_DEFAULT_LIMIT, SUPPORTED_STATS_TOPICS
+from src.utils.constants import POSTGRES_DEFAULT_LIMIT, RUNS_JOB_STATUSES, SUPPORTED_STATS_TOPICS
 from src.utils.utils import (
     RequestValidationError,
     build_aggregations_response,
@@ -45,6 +45,7 @@ class QueryParams:
         timestamp_end: Resolved end of time window in epoch milliseconds.
         source_app: Exact source application filter, or `None` for all applications.
         tenant_id: Exact raw tenant identifier filter, or `None` for all tenants.
+        status: Exact raw job status filter, or `None` for all statuses.
         cursor: Last `internal_id` from previous page; used only by paginated queries.
         limit: Maximum number of rows per page; used only by paginated queries.
     """
@@ -53,6 +54,7 @@ class QueryParams:
     timestamp_end: int
     source_app: str | None = None
     tenant_id: str | None = None
+    status: str | None = None
     cursor: int | None = None
     limit: int = POSTGRES_DEFAULT_LIMIT
 
@@ -124,10 +126,11 @@ class HandlerNamedQuery:
         rows, pagination = self.reader_postgres.read_jobs_detail(
             timestamp_start=params.timestamp_start,
             timestamp_end=params.timestamp_end,
-            cursor=params.cursor,
-            limit=params.limit,
             source_app=params.source_app,
             tenant_id=params.tenant_id,
+            status=params.status,
+            cursor=params.cursor,
+            limit=params.limit,
         )
         return build_success_response(rows, pagination)
 
@@ -138,6 +141,7 @@ class HandlerNamedQuery:
             timestamp_end=params.timestamp_end,
             source_app=params.source_app,
             tenant_id=params.tenant_id,
+            status=params.status,
         )
         return build_aggregations_response(asdict(result))
 
@@ -148,6 +152,7 @@ class HandlerNamedQuery:
             timestamp_end=params.timestamp_end,
             source_app=params.source_app,
             tenant_id=params.tenant_id,
+            status=params.status,
         )
         return build_breakdowns_response(asdict(result))
 
@@ -230,6 +235,7 @@ class HandlerNamedQuery:
             timestamp_end=timestamp_end,
             source_app=parsed_body.get("source_app"),
             tenant_id=parsed_body.get("tenant_id"),
+            status=parsed_body.get("status"),
             cursor=parsed_body.get("cursor"),
             limit=parsed_body.get("limit", POSTGRES_DEFAULT_LIMIT),
         )
@@ -267,8 +273,8 @@ class HandlerNamedQuery:
 
     @staticmethod
     def _validate_filters(parsed_body: dict[str, Any]) -> None:
-        """Reject non-string, non-null named-query filters."""
-        for field_name in ("source_app", "tenant_id"):
+        """Validate optional exact filters and the supported raw job statuses."""
+        for field_name in ("source_app", "tenant_id", "status"):
             value = parsed_body.get(field_name)
             if value is not None and not isinstance(value, str):
                 logger.warning(
@@ -278,3 +284,12 @@ class HandlerNamedQuery:
                 raise RequestValidationError(
                     build_error_response(400, "validation", f"Field '{field_name}' must be a string or null.")
                 )
+
+        status = parsed_body.get("status")
+        if status is not None and status not in RUNS_JOB_STATUSES:
+            logger.warning("Request rejected: job status is not supported.", extra={"field": "status"})
+            raise RequestValidationError(
+                build_error_response(
+                    400, "validation", f"Field 'status' must be one of: {', '.join(RUNS_JOB_STATUSES)}."
+                )
+            )
