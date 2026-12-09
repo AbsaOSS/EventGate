@@ -352,9 +352,9 @@ paths:
           description: Identifier of the named query to run
       requestBody:
         description: >
-          Query parameters. Shape depends on `query_name`: pagination fields for
-          `runs_jobs_detail`, time window and optional exact filters for
-          `runs_jobs_detail_aggregation` and `runs_jobs_detail_breakdowns`.
+          All three named queries accept time-window bounds and optional exact
+          `source_app`, `tenant_id`, and `status` filters. Only `runs_jobs_detail`
+          accepts pagination fields (`cursor` and `limit`).
         required: false
         content:
           application/json:

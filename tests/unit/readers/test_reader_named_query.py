@@ -435,7 +435,7 @@ class TestReadBreakdowns:
         mocker.patch.object(reader, "_require_connection_config")
         mocker.patch.object(reader, "_get_connection", return_value=connection)
 
-        result = reader.read_breakdowns(0, 1000, "App", "Tenant", status="failed")
+        result = reader.read_breakdowns(0, 1000, source_app="App", tenant_id="Tenant", status="failed")
 
         assert (
             RunsJobsBreakdowns(
