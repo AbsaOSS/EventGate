@@ -85,6 +85,3 @@ def log_configuration_source(target_logger: logging.Logger) -> None:
             "CONF_DIR env var points to a non-existent path; falling back.",
             extra={"invalid_conf_dir": INVALID_CONF_ENV, "conf_dir": CONF_DIR},
         )
-
-
-__all__ = ["resolve_conf_dir", "log_configuration_source", "CONF_DIR", "INVALID_CONF_ENV"]

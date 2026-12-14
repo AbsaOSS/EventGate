@@ -66,6 +66,3 @@ def resolve_log_level() -> tuple[int, str | None]:
     if isinstance(level, int):
         return level, None
     return logging.INFO, configured
-
-
-__all__ = ["TRACE_LEVEL", "configured_log_level", "resolve_log_level"]

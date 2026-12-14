@@ -48,6 +48,3 @@ def log_payload_at_trace(logger: logging.Logger, writer_name: str, message: dict
             )
     except (TypeError, ValueError):  # pragma: no cover - defensive serialization guard
         logger.trace("Writer payload is not serializable.", extra={"writer": writer_name})  # type: ignore[attr-defined]
-
-
-__all__ = ["log_payload_at_trace"]
