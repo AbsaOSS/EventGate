@@ -212,23 +212,3 @@ def bind_request_context(event: dict[str, Any], context: Any = None) -> str:
             )
 
     return correlation_id
-
-
-__all__ = [
-    "AWS_REQUEST_ID",
-    "CORRELATION_ID_HEADER",
-    "CORRELATION_ID_PATTERN",
-    "CORRELATION_ID_RESPONSE_HEADER",
-    "DEFAULT_SERVICE_NAME",
-    "NOISY_LOGGERS",
-    "REQUEST_ID_HEADER",
-    "TRACE_LEVEL",
-    "append_request_context",
-    "bind_request_context",
-    "configure_root_logging",
-    "configured_log_level",
-    "init_lambda_logging",
-    "refresh_sampled_log_level",
-    "logger",
-    "resolve_correlation_id",
-]
