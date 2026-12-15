@@ -81,6 +81,3 @@ def safe_serialize_for_log(message: object, redact_keys: list[str] | None = None
         return serialized
     except (TypeError, ValueError, OverflowError):  # pragma: no cover - catch serialization errors
         return ""
-
-
-__all__ = ["safe_serialize_for_log"]
