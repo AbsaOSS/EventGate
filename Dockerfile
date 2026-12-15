@@ -15,6 +15,8 @@
 #
 # Deploy to AWS Lambda via ECR
 
+FROM --platform=linux/arm64 ghcr.io/astral-sh/uv:0.13.9 AS uv
+
 FROM --platform=linux/arm64 public.ecr.aws/lambda/python:3.13-arm64
 
 # Directory with TRUSTED certs in PEM format
@@ -26,9 +28,9 @@ ARG SASL_SSL_ARTIFACTS=./sasl_ssl_artifacts
 COPY $TRUSTED_SSL_CERTS /opt/certs/
 
 # Production dependencies
-COPY requirements.txt ${LAMBDA_TASK_ROOT}/requirements.txt
+COPY pyproject.toml uv.lock ${LAMBDA_TASK_ROOT}/
 
-RUN \
+RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
   echo "######################################################" && \
   echo "### Import trusted certs before doing anything else ###" && \
   echo "######################################################" && \
@@ -50,12 +52,15 @@ RUN \
   echo "#################" && \
   echo "### librdkafka ###" && \
   echo "#################" && \
-    # Build librdkafka matching the confluent-kafka version pinned in requirements.txt. \
+    export UV_NO_CACHE=1 SSL_CERT_FILE=/etc/pki/tls/certs/ca-bundle.crt && \
+    uv export --locked --no-dev --no-emit-project --output-file /tmp/eventgate-runtime-requirements.txt && \
+    # Build librdkafka matching the confluent-kafka version resolved in uv.lock. \
     # The versions differ, so the librdkafka version is read from the confluent-kafka release notes. \
-    CONFLUENT_KAFKA_VERSION=$(grep ^confluent-kafka== ${LAMBDA_TASK_ROOT}/requirements.txt | cut -d "=" -f3) && \
-    LIBRD_KAFKA_VERSION=$(curl -s https://api.github.com/repos/confluentinc/confluent-kafka-python/releases/tags/v$CONFLUENT_KAFKA_VERSION \
-    | grep -oP -m1 'based on librdkafka v?\K[0-9]+(\.[0-9]+)+') && \
-    [ -n "$LIBRD_KAFKA_VERSION" ] || { echo "Could not determine librdkafka version"; exit 1; } && \
+    CONFLUENT_KAFKA_VERSION=$(python -c 'import tomllib; data = tomllib.load(open("uv.lock", "rb")); print(next(p["version"] for p in data["package"] if p["name"] == "confluent-kafka"))') && \
+    if ! LIBRD_KAFKA_VERSION=$(curl -fsS https://api.github.com/repos/confluentinc/confluent-kafka-python/releases/tags/v$CONFLUENT_KAFKA_VERSION \
+      | grep -oP -m1 'based on librdkafka v?\K[0-9]+(\.[0-9]+)+'); then \
+      echo "Could not determine librdkafka version"; exit 1; \
+    fi && \
     mkdir -p /tmp/env-install-workdir/librdkafka && \
     cd /tmp/env-install-workdir/librdkafka && \
     wget --ca-certificate=/etc/pki/tls/certs/ca-bundle.crt https://github.com/confluentinc/librdkafka/archive/v${LIBRD_KAFKA_VERSION}.tar.gz && \
@@ -63,16 +68,20 @@ RUN \
     cd /tmp/env-install-workdir/librdkafka/librdkafka-${LIBRD_KAFKA_VERSION} && \
     ./configure && make && make install && \
   echo "###################" && \
-  echo "### pip installs ###" && \
+  echo "### uv installs ###" && \
   echo "###################" && \
-    # requirements.txt pins the version of confluent-kafka. \
+    # The temporary export contains only locked runtime dependencies. \
     # --no-binary confluent-kafka forces source compilation against the system librdkafka \
     # built above, which includes Kerberos/GSSAPI support. The PyPI compiles without GSSAPI. \
-    pip install -r ${LAMBDA_TASK_ROOT}/requirements.txt --no-binary confluent-kafka && \
+    uv pip install --python /var/lang/bin/python3.13 \
+      --target ${LAMBDA_TASK_ROOT} --require-hashes --no-deps \
+      --no-binary confluent-kafka --no-binary psycopg2 \
+      --requirements /tmp/eventgate-runtime-requirements.txt && \
   echo "##############" && \
   echo "### cleanup ###" && \
   echo "##############" && \
     cd /root && \
+    rm /tmp/eventgate-runtime-requirements.txt && \
     rm -rf /tmp/env-install-workdir && \
   echo "##############" && \
   echo "### dnf clean ##" && \

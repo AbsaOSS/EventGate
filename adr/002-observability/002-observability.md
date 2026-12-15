@@ -139,7 +139,7 @@ Return resolved ID in `X-Correlation-ID` response header for every success and e
 ## Alternatives Considered
 
 1. **Plain standard-library logging with hand-written JSON formatter.** No new dependency, but Lambda context, cold-start detection, correlation-ID plumbing, and log sampling would require local implementation and maintenance.
-2. **AWS Lambda Powertools (chosen).** Purpose-built for Lambda. Provides JSON formatter, `cold_start`, `function_request_id`, and correlation-ID handling. It also ships `DEBUG` sampling. Lambdas deploy as container images, so change is one `requirements.txt` entry with no layer ARN per region. Cost: one production dependency and roughly 2–4 MB image size, negligible next to librdkafka build.
+2. **AWS Lambda Powertools (chosen).** Purpose-built for Lambda. Provides JSON formatter, `cold_start`, `function_request_id`, and correlation-ID handling. It also ships `DEBUG` sampling. Lambdas deploy as container images, so change was one `requirements.txt` entry with no layer ARN per region. Following the tooling migration in #279, production dependencies are declared in `pyproject.toml` and resolved in `uv.lock`; the deployment rationale is unchanged. Cost: one production dependency and roughly 2–4 MB image size, negligible next to librdkafka build.
 3. **Powertools plus X-Ray tracing.** Deferred. Target-account X-Ray usage remains undecided; it adds cost; `confluent-kafka` cannot be patched by X-Ray SDK, so Kafka spans need manual instrumentation. Correlation ID meets immediate need: joining log lines within invocation and across services.
 
 ## Related Tickets
