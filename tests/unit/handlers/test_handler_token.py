@@ -32,6 +32,12 @@ def token_handler():
     return HandlerToken(config)
 
 
+def test_missing_public_key_urls_remains_none():
+    handler = HandlerToken({})
+
+    assert handler.public_keys_url is None
+
+
 def test_get_token_endpoint(event_gate_module, make_event):
     event = make_event("/token")
     resp = event_gate_module.lambda_handler(event)

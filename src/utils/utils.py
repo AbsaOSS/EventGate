@@ -50,9 +50,11 @@ class Pagination(TypedDict):
 
 def _build_json_response(status: int, payload: dict[str, Any]) -> dict[str, Any]:
     """Build a standardized API Gateway Lambda Proxy response envelope.
+
     Args:
         status: HTTP status code.
         payload: The JSON-serializable response body.
+
     Returns:
         A dictionary compatible with API Gateway Lambda Proxy integration.
     """
@@ -65,10 +67,12 @@ def _build_json_response(status: int, payload: dict[str, Any]) -> dict[str, Any]
 
 def build_error_response(status: int, err_type: str, message: str) -> dict[str, Any]:
     """Build a standardized JSON error response body.
+
     Args:
         status: HTTP status code.
         err_type: A short error classifier (e.g. `auth`, `validation`).
         message: Human readable error description.
+
     Returns:
         A dictionary compatible with API Gateway Lambda Proxy integration.
     """
@@ -84,9 +88,11 @@ def build_error_response(status: int, err_type: str, message: str) -> dict[str, 
 
 def build_success_response(data: list[QueryRow], pagination: Pagination) -> dict[str, Any]:
     """Build a standardized JSON success response body for a paginated query result.
+
     Args:
         data: The rows returned by the query.
         pagination: Pagination metadata (e.g. `cursor`, `has_more`, `limit`).
+
     Returns:
         A dictionary compatible with API Gateway Lambda Proxy integration.
     """
@@ -108,8 +114,10 @@ def _build_result_response(key: str, result: dict[str, Any]) -> dict[str, Any]:
 
 def build_aggregations_response(aggregations: dict[str, Any]) -> dict[str, Any]:
     """Build a standardized JSON success response body for a window-wide aggregation result.
+
     Args:
         aggregations: The aggregation result, already converted to a plain dict.
+
     Returns:
         A dictionary compatible with API Gateway Lambda Proxy integration.
     """
@@ -118,21 +126,26 @@ def build_aggregations_response(aggregations: dict[str, Any]) -> dict[str, Any]:
 
 def build_breakdowns_response(breakdowns: dict[str, Any]) -> dict[str, Any]:
     """Build a standardized JSON success response body for a window-wide breakdown result.
+
     Args:
         breakdowns: The breakdown result, already converted to a plain dict.
+
     Returns:
         A dictionary compatible with API Gateway Lambda Proxy integration.
     """
     return _build_result_response("breakdowns", breakdowns)
 
 
-def resolve_request_window(timestamp_start: Any, timestamp_end: Any) -> tuple[int, int]:
+def resolve_request_window(timestamp_start: Any, timestamp_end: Any) -> tuple[int, int]:  # noqa: ANN401
     """Validate raw request bounds and resolve an ordered time window.
+
     Args:
-        timestamp_start: Raw inclusive start bound in epoch milliseconds, or `None` for *now - 7 days*.
+        timestamp_start: Unvalidated JSON start bound in epoch milliseconds, or `None` for *now - 7 days*.
         timestamp_end: Raw inclusive end bound in epoch milliseconds, or `None` for *now*.
+
     Returns:
         Ordered integer bounds, sampling the clock once only if a bound is missing.
+
     Raises:
         RequestValidationError: If a bound has an invalid type or the resolved start exceeds the end;
             carries a 400 response.
@@ -166,10 +179,13 @@ def resolve_request_window(timestamp_start: Any, timestamp_end: Any) -> tuple[in
 
 def resolve_request_topic(event: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
     """Resolve the `topic_name` path parameter and bind it as a request scoped log key.
+
     Shared by every `/{...}/{topic_name}` handler so the rejection message, the status code and
     the normalization stay identical across lambdas.
+
     Args:
         event: API Gateway proxy event.
+
     Returns:
         Tuple of (topic_name, error_response). On success `topic_name` is the lowercased topic and
         `error_response` is `None`; when the path parameter is missing `topic_name` is empty and
@@ -188,9 +204,11 @@ def resolve_request_topic(event: dict[str, Any]) -> tuple[str, dict[str, Any] | 
 
 def with_correlation_header(response: dict[str, Any], correlation_id: str) -> dict[str, Any]:
     """Add the correlation id header to a response so callers can quote it when reporting issues.
+
     Args:
         response: API Gateway response dictionary.
         correlation_id: Correlation id of the current request. Ignored when empty.
+
     Returns:
         The response with the correlation header set.
     """
@@ -207,16 +225,19 @@ def dispatch_request(
     event: dict[str, Any],
     route_map: dict[str, Callable[..., dict[str, Any]]],
     request_logger: logging.Logger,
-    context: Any = None,
+    context: object | None = None,
 ) -> dict[str, Any]:
     """Dispatch an API Gateway event to the matching route handler.
+
     Binds the request context to the logger, logs the request outcome and stamps the response
     with the correlation id.
+
     Args:
         event: API Gateway proxy event.
         route_map: Mapping of resource paths to handler callables.
         request_logger: Logger instance for error reporting.
         context: AWS Lambda context object, when available.
+
     Returns:
         API Gateway response dictionary.
     """
@@ -232,7 +253,7 @@ def dispatch_request(
         else:
             request_logger.debug("Dispatching request to the route handler.")
             response = route_function(event)
-    except Exception:  # pylint: disable=broad-exception-caught
+    except Exception:
         # Boundary handler: any escaping exception must become a stable 500 with a logged cause,
         # otherwise API Gateway returns an opaque 502 and the traceback is unstructured.
         request_logger.exception("Unhandled error while processing the request.")
@@ -247,9 +268,11 @@ def dispatch_request(
 
 def load_postgres_config(secret_name: str, secret_region: str) -> dict[str, Any]:
     """Load PostgreSQL connection config from AWS Secrets Manager.
+
     Args:
         secret_name: Name or ARN of the secret.
         secret_region: AWS region where the secret is stored.
+
     Returns:
         Parsed connection dict with keys like database, host, user, password, port.
         Returns {"database": ""} when secret_name or secret_region is empty.

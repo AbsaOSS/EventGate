@@ -49,6 +49,7 @@ class HandlerStats:
     @staticmethod
     def _log_field_rejected(field_name: str) -> None:
         """Log a rejected request body field.
+
         Args:
             field_name: Name of the field that failed validation.
         """
@@ -56,8 +57,10 @@ class HandlerStats:
 
     def handle_request(self, event: dict[str, Any]) -> dict[str, Any]:
         """Handle POST /stats/{topic_name} requests.
+
         Args:
             event: API Gateway proxy event.
+
         Returns:
             API Gateway response dict.
         """

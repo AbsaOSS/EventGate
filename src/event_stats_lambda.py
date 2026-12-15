@@ -19,8 +19,8 @@
 import time
 from typing import Any
 
-from src.handlers.handler_named_query import HandlerNamedQuery
 from src.handlers.handler_health import HandlerHealth
+from src.handlers.handler_named_query import HandlerNamedQuery
 from src.handlers.handler_stats import HandlerStats
 from src.readers.reader_postgres import ReaderPostgres
 from src.utils.conf_path import CONF_DIR, log_configuration_source
@@ -64,11 +64,13 @@ ROUTE_MAP: dict[str, Any] = {
 }
 
 
-def lambda_handler(event: dict[str, Any], context: Any = None) -> dict[str, Any]:
+def lambda_handler(event: dict[str, Any], context: object | None = None) -> dict[str, Any]:
     """AWS Lambda entry point for EventStats. Dispatches based on API Gateway proxy resource field.
+
     Args:
         event: The event data from API Gateway.
         context: The AWS Lambda context object, used to enrich logs with the execution context.
+
     Returns:
         A dictionary compatible with API Gateway Lambda Proxy integration.
     """

@@ -18,7 +18,7 @@
 
 import base64
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import jwt
@@ -28,10 +28,10 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 
 from src.utils.constants import (
-    TOKEN_PROVIDER_URL_KEY,
-    TOKEN_PUBLIC_KEYS_URL_KEY,
-    TOKEN_PUBLIC_KEY_URL_KEY,
     SSL_CA_BUNDLE_KEY,
+    TOKEN_PROVIDER_URL_KEY,
+    TOKEN_PUBLIC_KEY_URL_KEY,
+    TOKEN_PUBLIC_KEYS_URL_KEY,
 )
 
 logger = logging.getLogger(__name__)
@@ -42,9 +42,9 @@ class HandlerToken:
 
     _REFRESH_INTERVAL = timedelta(minutes=28)
 
-    def __init__(self, config):
+    def __init__(self, config: dict[str, Any]) -> None:
         self.provider_url: str = config.get(TOKEN_PROVIDER_URL_KEY, "")
-        self.public_keys_url: str = config.get(TOKEN_PUBLIC_KEYS_URL_KEY) or config.get(TOKEN_PUBLIC_KEY_URL_KEY)
+        self.public_keys_url: str | None = config.get(TOKEN_PUBLIC_KEYS_URL_KEY) or config.get(TOKEN_PUBLIC_KEY_URL_KEY)
         self.public_keys: list[RSAPublicKey] = []
         self._last_loaded_at: datetime | None = None
         self.ssl_ca_bundle: str | bool = config.get(SSL_CA_BUNDLE_KEY, True)
@@ -55,7 +55,7 @@ class HandlerToken:
 
         if self._last_loaded_at is None:
             return
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         if now - self._last_loaded_at < self._REFRESH_INTERVAL:
             logger.debug("Token public keys are up to date, no refresh needed.")
             return
@@ -70,22 +70,23 @@ class HandlerToken:
 
     def with_public_keys_queried(self) -> "HandlerToken":
         """Load token public keys from the configured URL.
+
         Returns:
             The current instance with loaded public keys.
+
         Raises:
             RuntimeError: If fetching or deserializing the public keys fails.
         """
         logger.debug("Loading token public keys.")
 
         try:
-            response_json = requests.get(self.public_keys_url, verify=self.ssl_ca_bundle, timeout=5).json()
+            # Let Requests reject missing URLs through the existing exception boundary.
+            response_json = requests.get(cast(str, self.public_keys_url), verify=self.ssl_ca_bundle, timeout=5).json()
             raw_keys: list[str] = []
 
             if isinstance(response_json, dict):
                 if "keys" in response_json and isinstance(response_json["keys"], list):
-                    for item in response_json["keys"]:
-                        if "key" in item:
-                            raw_keys.append(item["key"].strip())
+                    raw_keys.extend(item["key"].strip() for item in response_json["keys"] if "key" in item)
                 elif "key" in response_json:
                     raw_keys.append(response_json["key"].strip())
 
@@ -96,7 +97,7 @@ class HandlerToken:
                 cast(RSAPublicKey, serialization.load_der_public_key(base64.b64decode(raw_key))) for raw_key in raw_keys
             ]
             logger.info("Loaded token public keys.", extra={"public_key_count": len(self.public_keys)})
-            self._last_loaded_at = datetime.now(timezone.utc)
+            self._last_loaded_at = datetime.now(UTC)
 
             return self
         except (requests.RequestException, ValueError, KeyError, UnsupportedAlgorithm) as exc:
@@ -108,10 +109,13 @@ class HandlerToken:
 
     def decode_jwt(self, token_encoded: str) -> dict[str, Any]:
         """Decode and verify a JWT using the loaded public keys.
+
         Args:
             token_encoded: The encoded JWT token.
+
         Returns:
             The decoded JWT payload.
+
         Raises:
             jwt.PyJWTError: If verification fails for all public keys.
         """
@@ -140,8 +144,10 @@ class HandlerToken:
     @staticmethod
     def extract_token(event_headers: dict[str, str]) -> str:
         """Extract the bearer (custom/standard) token from event headers.
+
         Args:
             event_headers: The event headers.
+
         Returns:
             The extracted bearer token, or an empty string if not found.
         """
@@ -168,5 +174,4 @@ class HandlerToken:
         # Case-insensitive match for 'Bearer ' prefix
         if not auth_val.lower().startswith("bearer "):
             return ""
-        token_part = auth_val[7:].strip()  # len('Bearer ')==7
-        return token_part
+        return auth_val[7:].strip()  # len('Bearer ')==7

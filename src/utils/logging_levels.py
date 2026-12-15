@@ -24,6 +24,7 @@ Powertools as well.
 
 import logging
 import os
+from typing import Any
 
 TRACE_LEVEL = 5
 
@@ -31,23 +32,24 @@ TRACE_LEVEL = 5
 if not hasattr(logging, "TRACE"):
     logging.addLevelName(TRACE_LEVEL, "TRACE")
 
-    def trace(self: logging.Logger, message: str, *args, **kws):  # type: ignore[override]
+    def trace(self: logging.Logger, message: str, *args: object, **kws: Any) -> None:  # noqa: ANN401
         """Log a message with TRACE level.
 
         Args:
             self: Logger instance.
             message: Log message format string.
             *args: Positional arguments for message formatting.
-            **kws: Keyword arguments passed to _log.
+            **kws: Heterogeneous logging kwargs forwarded unchanged to `_log`.
         """
         if self.isEnabledFor(TRACE_LEVEL):
-            self._log(TRACE_LEVEL, message, args, **kws)  # pylint: disable=protected-access
+            self._log(TRACE_LEVEL, message, args, **kws)
 
     logging.Logger.trace = trace  # type: ignore[attr-defined]
 
 
 def configured_log_level() -> str:
     """Read the log level requested through the environment.
+
     Returns:
         The upper-cased level name, defaulting to `INFO`.
     """
@@ -56,6 +58,7 @@ def configured_log_level() -> str:
 
 def resolve_log_level() -> tuple[int, str | None]:
     """Resolve the configured log level to a numeric logging level.
+
     Returns:
         Tuple of (level, rejected). `level` is the numeric level for the configured name, falling
         back to `logging.INFO` when the name is unknown; `rejected` is that unusable name, or

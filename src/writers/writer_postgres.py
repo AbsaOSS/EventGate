@@ -16,30 +16,36 @@
 
 """Postgres writer for storing events in PostgreSQL database."""
 
+from __future__ import annotations
+
 import json
 import logging
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import cached_property
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import aiosql
 from botocore.exceptions import BotoCoreError, ClientError
 
+import src.utils.postgres_base as _pb
 from src.utils.constants import (
+    POSTGRES_WRITE_TOPICS,
     REQUIRED_CONNECTION_FIELDS,
     TOPIC_DLCHANGE,
     TOPIC_RUNS,
     TOPIC_STATUS_CHANGE,
     TOPIC_TEST,
-    POSTGRES_WRITE_TOPICS,
 )
-from src.utils.postgres_base import PsycopgError, PostgresBase
-import src.utils.postgres_base as _pb
+from src.utils.postgres_base import PostgresBase, PsycopgError
 from src.utils.trace_logging import log_payload_at_trace
 from src.writers.writer import HealthCheckError, WriteError, Writer
+
+# Type-only driver imports; future annotations preserve optional runtime loading
+if TYPE_CHECKING:
+    import psycopg2.extensions
 
 logger = logging.getLogger(__name__)
 
@@ -69,18 +75,18 @@ class WriterPostgres(Writer, PostgresBase):
     def _queries(self) -> WriterQueries:
         """Load SQL queries from the `sql/` directory via aiosql."""
         queries = aiosql.from_path(_SQL_DIR, "psycopg2")
-        # aiosql loads SQL files and attaches query functions as dynamic attributes at runtime.
-        # pylint cannot resolve these statically.
+        # aiosql generates query attributes at runtime; getattr preserves static-checker compatibility.
         return WriterQueries(
-            insert_dlchange=queries.insert_dlchange.sql,  # pylint: disable=no-member
-            insert_run=queries.insert_run.sql,  # pylint: disable=no-member
-            insert_run_job=queries.insert_run_job.sql,  # pylint: disable=no-member
-            insert_test=queries.insert_test.sql,  # pylint: disable=no-member
-            upsert_status_change=queries.upsert_status_change.sql,  # pylint: disable=no-member
+            insert_dlchange=getattr(queries, "insert_dlchange").sql,  # noqa: B009
+            insert_run=getattr(queries, "insert_run").sql,  # noqa: B009
+            insert_run_job=getattr(queries, "insert_run_job").sql,  # noqa: B009
+            insert_test=getattr(queries, "insert_test").sql,  # noqa: B009
+            upsert_status_change=getattr(queries, "upsert_status_change").sql,  # noqa: B009
         )
 
-    def _insert_dlchange(self, cursor: Any, message: dict[str, Any]) -> None:
+    def _insert_dlchange(self, cursor: psycopg2.extensions.cursor, message: dict[str, Any]) -> None:
         """Insert a dlchange style event row.
+
         Args:
             cursor: Database cursor.
             message: Event payload.
@@ -106,8 +112,9 @@ class WriterPostgres(Writer, PostgresBase):
             },
         )
 
-    def _insert_run(self, cursor: Any, message: dict[str, Any]) -> None:
+    def _insert_run(self, cursor: psycopg2.extensions.cursor, message: dict[str, Any]) -> None:
         """Insert a run event row plus related job rows.
+
         Args:
             cursor: Database cursor.
             message: Event payload (includes jobs array).
@@ -141,8 +148,9 @@ class WriterPostgres(Writer, PostgresBase):
                 },
             )
 
-    def _insert_test(self, cursor: Any, message: dict[str, Any]) -> None:
+    def _insert_test(self, cursor: psycopg2.extensions.cursor, message: dict[str, Any]) -> None:
         """Insert a test topic row.
+
         Args:
             cursor: Database cursor.
             message: Event payload.
@@ -161,13 +169,14 @@ class WriterPostgres(Writer, PostgresBase):
             },
         )
 
-    def _upsert_status_change(self, cursor: Any, message: dict[str, Any]) -> None:
+    def _upsert_status_change(self, cursor: psycopg2.extensions.cursor, message: dict[str, Any]) -> None:
         """Upsert a status_change event into the aggregated job table.
+
         Args:
             cursor: Database cursor.
             message: Event payload.
         """
-        ts = datetime.fromtimestamp(message["timestamp_event"] / 1000.0, tz=timezone.utc)
+        ts = datetime.fromtimestamp(message["timestamp_event"] / 1000.0, tz=UTC)
         event_type = message["event_type"]
         # An unrecognized event_type leaves every timestamp below unset and still upserts a row,
         # so this line is the only trace of why the stored record looks empty.
@@ -224,12 +233,14 @@ class WriterPostgres(Writer, PostgresBase):
             },
         )
 
-    def write(self, topic_name: str, message: dict[str, Any], message_key: str = "") -> None:
+    def write(self, topic_name: str, message: dict[str, Any], message_key: str = "") -> None:  # noqa: ARG002
         """Dispatch insertion for a topic into the correct Postgres table(s).
+
         Args:
             topic_name: Incoming topic identifier.
             message: JSON-serializable payload.
             message_key: Optional transport key (unused by Postgres writer).
+
         Raises:
             WriteError: If publishing fails.
         """
@@ -272,7 +283,9 @@ class WriterPostgres(Writer, PostgresBase):
             logger.exception("Postgres writer failed while inserting the message.")
             raise WriteError(err_msg) from e
 
-    def _write_topic(self, connection: Any, topic_name: str, message: dict[str, Any]) -> None:
+    def _write_topic(
+        self, connection: psycopg2.extensions.connection, topic_name: str, message: dict[str, Any]
+    ) -> None:
         """Execute the insert for the given topic inside a transaction."""
         started_at = time.perf_counter()
         logger.debug("Inserting message into Postgres.")
@@ -300,8 +313,10 @@ class WriterPostgres(Writer, PostgresBase):
 
     def check_health(self) -> str | None:
         """Check PostgreSQL writer health.
+
         Returns:
             `None` when healthy, `"not configured"` when intentionally disabled.
+
         Raises:
             HealthCheckError: If the PostgreSQL configuration is invalid or incomplete.
         """

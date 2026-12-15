@@ -41,7 +41,7 @@ def test_load_access_config_from_local_file():
     handler = HandlerTopic(config, mock_aws_s3, mock_handler_token, mock_writers)
 
     access_data = {"public.cps.za.test": ["TestUser"]}
-    with patch("builtins.open", mock_open(read_data=json.dumps(access_data))):
+    with patch("pathlib.Path.open", mock_open(read_data=json.dumps(access_data))):
         result = handler.with_load_access_config()
 
     assert result is handler
@@ -87,7 +87,7 @@ def test_load_topic_keys_config_from_local_file():
     handler = HandlerTopic(config, mock_aws_s3, mock_handler_token, mock_writers)
 
     topic_keys_data = {"public.cps.za.test": "event_id"}
-    with patch("builtins.open", mock_open(read_data=json.dumps(topic_keys_data))):
+    with patch("pathlib.Path.open", mock_open(read_data=json.dumps(topic_keys_data))):
         result = handler.with_load_topic_keys_config()
 
     assert result is handler
@@ -140,11 +140,11 @@ def test_load_topic_schemas_success():
 
     def mock_open_side_effect(file_path, *_args, **_kwargs):
         for filename, schema in mock_schemas.items():
-            if filename in file_path:
+            if filename in str(file_path):
                 return mock_open(read_data=json.dumps(schema)).return_value
         raise FileNotFoundError(file_path)
 
-    with patch("builtins.open", side_effect=mock_open_side_effect):
+    with patch("pathlib.Path.open", autospec=True, side_effect=mock_open_side_effect):
         result = handler.with_load_topic_schemas()
 
     assert result is handler

@@ -20,8 +20,9 @@ import json
 import logging
 import os
 import time
-from typing import Any, Optional
-from confluent_kafka import Producer, KafkaException
+from typing import Any
+
+from confluent_kafka import KafkaError, KafkaException, Message, Producer
 
 from src.utils.trace_logging import log_payload_at_trace
 from src.writers.writer import HealthCheckError, WriteError, Writer
@@ -36,16 +37,18 @@ _RETRY_BACKOFF_SEC = float(os.environ.get("KAFKA_RETRY_BACKOFF", "0.5"))
 
 class WriterKafka(Writer):
     """Kafka writer for publishing messages to Kafka topics.
+
     The Kafka producer is created on the first write() call.
     """
 
     def __init__(self, config: dict[str, Any]) -> None:
         super().__init__(config)
-        self._producer: Optional["Producer"] = None
+        self._producer: Producer | None = None
         logger.debug("Initialized Kafka writer.")
 
     def _create_producer(self) -> Producer | None:
         """Create Kafka producer from config.
+
         Returns:
             None if bootstrap server not configured else Producer instance.
         """
@@ -75,8 +78,10 @@ class WriterKafka(Writer):
 
     def _flush_with_timeout(self, timeout: float) -> int | None:
         """Flush the Kafka producer with a timeout.
+
         Args:
             timeout: Timeout in seconds.
+
         Returns:
             Number of messages still pending after flush (0 = all delivered).
             None if the producer stub doesn't provide a count.
@@ -88,12 +93,15 @@ class WriterKafka(Writer):
         except TypeError:
             return self._producer.flush()
 
-    def write(self, topic_name: str, message: dict[str, Any], message_key: str = "") -> None:
+    # Follow-up: split delivery/retry orchestration without changing its failure aggregation contract.
+    def write(self, topic_name: str, message: dict[str, Any], message_key: str = "") -> None:  # noqa: C901
         """Publish a message to Kafka.
+
         Args:
             topic_name: Kafka topic to publish to.
             message: JSON-serializable payload.
             message_key: Optional Kafka key used for partitioning.
+
         Raises:
             WriteError: If publishing fails.
         """
@@ -113,7 +121,7 @@ class WriterKafka(Writer):
         delivery: dict[str, Any] = {}
         started_at = time.perf_counter()
 
-        def delivery_report(err: Any, msg: Any) -> None:
+        def delivery_report(err: KafkaError | None, msg: Message) -> None:
             """Collect the Kafka delivery outcome for logging and error reporting."""
             if err is not None:
                 errors.append(str(err))
@@ -192,8 +200,10 @@ class WriterKafka(Writer):
 
     def check_health(self) -> str | None:
         """Check Kafka writer health.
+
         Returns:
             `None` when healthy, `"not configured"` when intentionally disabled.
+
         Raises:
             HealthCheckError: If the Kafka producer cannot be initialized.
         """

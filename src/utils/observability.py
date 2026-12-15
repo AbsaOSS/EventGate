@@ -117,8 +117,10 @@ def refresh_sampled_log_level() -> int:
 
 def init_lambda_logging(module_name: str) -> logging.Logger:
     """Configure logging for a lambda entry point.
+
     Args:
         module_name: Typically `__name__` of the calling entry point module.
+
     Returns:
         The module logger to use for the rest of the module.
     """
@@ -136,8 +138,10 @@ def init_lambda_logging(module_name: str) -> logging.Logger:
 
 def resolve_correlation_id(event: dict[str, Any]) -> str:
     """Resolve the correlation id for an invocation.
+
     Args:
         event: API Gateway proxy event.
+
     Returns:
         The caller supplied correlation id when present and well-formed, otherwise the
         API Gateway request id, otherwise an empty string.
@@ -155,8 +159,9 @@ def resolve_correlation_id(event: dict[str, Any]) -> str:
     return str(api_request_id) if api_request_id else ""
 
 
-def append_request_context(**context_keys: Any) -> None:
+def append_request_context(**context_keys: object) -> None:
     """Append structured log context for the current invocation only.
+
     Args:
         **context_keys: Key/value pairs added to every subsequent log line of this invocation.
     """
@@ -173,11 +178,13 @@ def _clear_request_context() -> None:
         _request_context_key_names.clear()
 
 
-def bind_request_context(event: dict[str, Any], context: Any = None) -> str:
+def bind_request_context(event: dict[str, Any], context: object | None = None) -> str:
     """Bind Lambda and request context to the logger for the current invocation.
+
     Args:
         event: API Gateway proxy event.
         context: AWS Lambda context object. May be `None` when invoked locally or from tests.
+
     Returns:
         The resolved correlation id (possibly an empty string).
     """
@@ -228,7 +235,7 @@ __all__ = [
     "configure_root_logging",
     "configured_log_level",
     "init_lambda_logging",
-    "refresh_sampled_log_level",
     "logger",
+    "refresh_sampled_log_level",
     "resolve_correlation_id",
 ]

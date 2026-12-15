@@ -21,7 +21,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import cached_property
 from pathlib import Path
 from typing import Any
@@ -49,7 +49,7 @@ from src.utils.constants import (
     TIMELINE_BUCKET_DAY,
     TIMELINE_BUCKET_HOUR,
 )
-from src.utils.postgres_base import PostgresConfig, PsycopgError, PostgresBase
+from src.utils.postgres_base import PostgresBase, PostgresConfig, PsycopgError
 from src.utils.utils import Pagination, QueryRow
 from src.writers.writer import HealthCheckError
 
@@ -92,19 +92,22 @@ class ReaderPostgres(PostgresBase):
         """Load and cache the required SQL statements without accessing the database."""
         try:
             queries = aiosql.from_path(_SQL_DIR / "runs.sql", "psycopg2")
+            # aiosql generates query attributes at runtime; getattr preserves static-checker compatibility.
             return ReaderQueries(
-                jobs_detail=getattr(queries, "runs_jobs_detail").sql,
-                aggregation_summary=getattr(queries, "runs_jobs_detail_aggregation_summary").sql,
-                aggregation_timeline=getattr(queries, "runs_jobs_detail_aggregation_timeline").sql,
-                breakdowns=getattr(queries, "runs_jobs_detail_breakdowns").sql,
+                jobs_detail=getattr(queries, "runs_jobs_detail").sql,  # noqa: B009
+                aggregation_summary=getattr(queries, "runs_jobs_detail_aggregation_summary").sql,  # noqa: B009
+                aggregation_timeline=getattr(queries, "runs_jobs_detail_aggregation_timeline").sql,  # noqa: B009
+                breakdowns=getattr(queries, "runs_jobs_detail_breakdowns").sql,  # noqa: B009
             )
         except (OSError, ValueError, AttributeError, SQLLoadException, SQLParseException) as exc:
             raise QueryConfigurationError("SQL query configuration error.") from exc
 
     def _require_connection_config(self) -> PostgresConfig:
         """Load and validate the PostgreSQL connection config, or raise.
+
         Returns:
             The validated connection config dict.
+
         Raises:
             RuntimeError: On config retrieval errors or missing required fields.
         """
@@ -131,14 +134,17 @@ class ReaderPostgres(PostgresBase):
         limit: int = POSTGRES_DEFAULT_LIMIT,
     ) -> tuple[list[QueryRow], Pagination]:
         """Query run/job statistics with keyset pagination.
+
         Args:
             timestamp_start: Resolved inclusive start of time window in epoch milliseconds.
             timestamp_end: Resolved inclusive end of time window in epoch milliseconds.
             cursor: Last `internal_id` from previous page (keyset pagination).
             limit: Maximum number of rows per page.
+
         Returns:
             Tuple of (rows, pagination), where each row is a dict with
             raw and computed columns and pagination contains cursor info.
+
         Raises:
             RuntimeError: On database connectivity or query errors.
         """
@@ -184,6 +190,7 @@ class ReaderPostgres(PostgresBase):
         limit: int = POSTGRES_DEFAULT_LIMIT,
     ) -> tuple[list[QueryRow], Pagination]:
         """Read run/job details with keyset pagination and optional filters.
+
         Args:
             timestamp_start: Resolved inclusive start of time window in epoch milliseconds.
             timestamp_end: Resolved inclusive end of time window in epoch milliseconds.
@@ -192,9 +199,11 @@ class ReaderPostgres(PostgresBase):
             status: Exact raw job status filter, or `None` for all statuses.
             cursor: Last `internal_id` from previous page (keyset pagination).
             limit: Maximum number of rows per page.
+
         Returns:
             Tuple of (rows, pagination), where each row is a dict with raw and
             computed columns and pagination contains cursor info.
+
         Raises:
             RuntimeError: On SQL configuration or database connectivity/query errors.
         """
@@ -311,14 +320,17 @@ class ReaderPostgres(PostgresBase):
         status: str | None = None,
     ) -> RunsJobsAggregations:
         """Read window-wide run/job aggregations and a bucketed timeline.
+
         Args:
             timestamp_start: Resolved inclusive start of time window in epoch milliseconds.
             timestamp_end: Resolved inclusive end of time window in epoch milliseconds.
             source_app: Exact source application filter, or `None` for all applications.
             tenant_id: Exact raw tenant identifier filter, or `None` for all tenants.
             status: Exact raw job status filter, or `None` for all statuses.
+
         Returns:
             `RunsJobsAggregations` with window-wide totals, success rate, and a bucketed timeline.
+
         Raises:
             RuntimeError: On SQL configuration or database connectivity/query errors.
         """
@@ -360,14 +372,17 @@ class ReaderPostgres(PostgresBase):
         status: str | None = None,
     ) -> RunsJobsBreakdowns:
         """Read complete tenant/source job-row distributions for the selected window.
+
         Args:
             timestamp_start: Resolved inclusive parent-run start in epoch milliseconds.
             timestamp_end: Resolved inclusive end bound on parent-run start in epoch milliseconds.
             source_app: Exact source application filter, or `None` for all applications.
             tenant_id: Exact raw tenant identifier filter, or `None` for all tenants.
             status: Exact raw job status filter, or `None` for all statuses.
+
         Returns:
             Both distributions, ordered by identifier, with the resolved window.
+
         Raises:
             RuntimeError: On SQL configuration or database connectivity/query errors.
         """
@@ -478,8 +493,10 @@ class ReaderPostgres(PostgresBase):
     @staticmethod
     def _format_runs_jobs_detail_row(row: dict[str, Any]) -> dict[str, Any]:
         """Add computed columns to a `runs_jobs_detail` result row.
+
         Args:
             row: Raw database row dict.
+
         Returns:
             Row dict enriched with computed fields.
         """
@@ -488,7 +505,7 @@ class ReaderPostgres(PostgresBase):
 
         # run_date: date portion of the job-level timestamp_start (DD-MM-YYYY, UTC).
         if ts_start is not None:
-            row["run_date"] = datetime.fromtimestamp(ts_start / 1000, tz=timezone.utc).strftime("%d-%m-%Y")
+            row["run_date"] = datetime.fromtimestamp(ts_start / 1000, tz=UTC).strftime("%d-%m-%Y")
         else:
             row["run_date"] = None
 
@@ -515,12 +532,12 @@ class ReaderPostgres(PostgresBase):
 
         # start_time / end_time: formatted job timestamps (UTC).
         if ts_start is not None:
-            row["start_time"] = datetime.fromtimestamp(ts_start / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            row["start_time"] = datetime.fromtimestamp(ts_start / 1000, tz=UTC).strftime("%Y-%m-%d %H:%M:%S")
         else:
             row["start_time"] = None
 
         if ts_end is not None:
-            row["end_time"] = datetime.fromtimestamp(ts_end / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            row["end_time"] = datetime.fromtimestamp(ts_end / 1000, tz=UTC).strftime("%Y-%m-%d %H:%M:%S")
         else:
             row["end_time"] = None
 
@@ -529,11 +546,14 @@ class ReaderPostgres(PostgresBase):
     @staticmethod
     def _format_row(row: dict[str, Any]) -> dict[str, Any]:
         """Add computed columns to a result row.
+
         Computed fields mirror the Qlik load-script transformations:
         `run_date`, `run_status`, `formatted_tenant`, `elapsed_time`,
         `start_time`, `end_time`.
+
         Args:
             row: Raw database row dict.
+
         Returns:
             Row dict enriched with computed fields.
         """
@@ -543,7 +563,7 @@ class ReaderPostgres(PostgresBase):
 
         # run_date: date portion of run-level timestamp_start (DD-MM-YYYY).
         if run_ts_start is not None:
-            row["run_date"] = datetime.fromtimestamp(run_ts_start / 1000, tz=timezone.utc).strftime("%d-%m-%Y")
+            row["run_date"] = datetime.fromtimestamp(run_ts_start / 1000, tz=UTC).strftime("%d-%m-%Y")
         else:
             row["run_date"] = None
 
@@ -571,12 +591,12 @@ class ReaderPostgres(PostgresBase):
 
         # start_time / end_time: formatted job timestamps (UTC).
         if ts_start is not None:
-            row["start_time"] = datetime.fromtimestamp(ts_start / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            row["start_time"] = datetime.fromtimestamp(ts_start / 1000, tz=UTC).strftime("%Y-%m-%d %H:%M:%S")
         else:
             row["start_time"] = None
 
         if ts_end is not None:
-            row["end_time"] = datetime.fromtimestamp(ts_end / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            row["end_time"] = datetime.fromtimestamp(ts_end / 1000, tz=UTC).strftime("%Y-%m-%d %H:%M:%S")
         else:
             row["end_time"] = None
 
@@ -584,6 +604,7 @@ class ReaderPostgres(PostgresBase):
 
     def check_health(self) -> str | None:
         """Check PostgreSQL reader health.
+
         Raises:
             HealthCheckError: If the reader configuration is invalid or incomplete.
         """
