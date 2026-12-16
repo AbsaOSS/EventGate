@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class QueryParams:
     """Validated parameters shared by named queries.
+
     Attributes:
         timestamp_start: Resolved start of time window in epoch milliseconds.
         timestamp_end: Resolved end of time window in epoch milliseconds.
@@ -62,6 +63,7 @@ class QueryParams:
 @dataclass(frozen=True)
 class QueryRoute:
     """Bind a named query to its executor and request capabilities.
+
     Attributes:
         paginated: Whether the request accepts pagination fields.
         execute: Executor accepting validated parameters.
@@ -89,8 +91,10 @@ class HandlerNamedQuery:
 
     def handle_request(self, event: dict[str, Any]) -> dict[str, Any]:
         """Handle POST /stats/{topic_name}/query/{query_name} requests.
+
         Args:
             event: API Gateway proxy event.
+
         Returns:
             API Gateway response dict.
         """
@@ -158,9 +162,11 @@ class HandlerNamedQuery:
 
     def _resolve_route(self, topic_name: str, query_name: str) -> QueryRoute | dict[str, Any]:
         """Validate the path parameters and resolve an explicitly exposed route.
+
         Args:
             topic_name: The lower-cased `topic_name` path parameter.
             query_name: The lower-cased `query_name` path parameter.
+
         Returns:
             The route, or an `error_response` dict if validation fails.
         """
@@ -186,10 +192,13 @@ class HandlerNamedQuery:
     @staticmethod
     def _parse_json_object(body: str | None) -> dict[str, Any]:
         """Parse the request body as a JSON object.
+
         Args:
             body: The raw request body (JSON string) from the API Gateway event, or `None`.
+
         Returns:
             The parsed JSON object.
+
         Raises:
             RequestValidationError: If the body is not valid JSON or not a JSON object.
         """
@@ -208,18 +217,21 @@ class HandlerNamedQuery:
         return parsed_body
 
     @staticmethod
-    def _is_int(value: Any) -> bool:
+    def _is_int(value: object) -> bool:
         """Return whether `value` is an integer, excluding booleans."""
         return isinstance(value, int) and not isinstance(value, bool)
 
     @staticmethod
     def _validate_event_body(body: str | None, paginated: bool) -> QueryParams:
         """Parse and validate the request body once.
+
         Args:
             body: The raw request body (JSON string) from the API Gateway event, or `None`.
             paginated: Whether the request accepts pagination fields.
+
         Returns:
             Validated `QueryParams`.
+
         Raises:
             RequestValidationError: If the body is invalid; carries the `error_response` dict.
         """

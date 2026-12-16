@@ -53,7 +53,7 @@ def test_local_access_config_branch():
         patch("boto3.Session") as mock_session,
         patch("boto3.client") as mock_boto_client,
         patch("confluent_kafka.Producer") as mock_kafka_producer,
-        patch("builtins.open", side_effect=open_side_effect),
+        patch("pathlib.Path.open", autospec=True, side_effect=open_side_effect),
     ):
         mock_get.return_value.json.return_value = {"key": "ZHVtbXk="}  # base64 for 'dummy'
         mock_load_key.return_value = object()

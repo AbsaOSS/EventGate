@@ -17,9 +17,10 @@
 """Constants and enums used across the project."""
 
 # Configuration keys
-TOKEN_PROVIDER_URL_KEY = "token_provider_url"
-TOKEN_PUBLIC_KEY_URL_KEY = "token_public_key_url"
-TOKEN_PUBLIC_KEYS_URL_KEY = "token_public_keys_url"
+# Configuration field names, not token or credential values.
+TOKEN_PROVIDER_URL_KEY = "token_provider_url"  # noqa: S105
+TOKEN_PUBLIC_KEY_URL_KEY = "token_public_key_url"  # noqa: S105
+TOKEN_PUBLIC_KEYS_URL_KEY = "token_public_keys_url"  # noqa: S105
 SSL_CA_BUNDLE_KEY = "ssl_ca_bundle"
 
 # Postgres connection

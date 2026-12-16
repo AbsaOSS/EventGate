@@ -16,14 +16,20 @@
 
 """Shared base class for PostgreSQL reader and writer."""
 
+from __future__ import annotations
+
 import logging
 import os
 from collections.abc import Callable
 from functools import cached_property
-from typing import Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from src.utils.constants import POSTGRES_CONNECT_TIMEOUT_SECONDS, POSTGRES_MAX_RETRIES
 from src.utils.utils import load_postgres_config
+
+# Type-only driver imports; future annotations preserve optional runtime loading
+if TYPE_CHECKING:
+    import psycopg2.extensions as pg_extensions
 
 try:
     import psycopg2
@@ -54,10 +60,13 @@ class PostgresConfig(TypedDict):
 
 def _build_postgres_config(aws_secret: dict[str, Any]) -> PostgresConfig:
     """Validate and build a `PostgresConfig` from an AWS Secrets Manager dict.
+
     Args:
         aws_secret: Dictionary loaded from AWS Secrets Manager.
+
     Returns:
         A validated `PostgresConfig`.
+
     Raises:
         ValueError: If `database` is present but other required fields are
             missing or invalid.
@@ -92,8 +101,7 @@ class PostgresBase:
     def __init__(self) -> None:
         self._secret_name = os.environ.get("POSTGRES_SECRET_NAME", "")
         self._secret_region = os.environ.get("POSTGRES_SECRET_REGION", "")
-        # Any because psycopg2.extensions.connection is unavailable when psycopg2 is not installed.
-        self._connection: Any | None = None
+        self._connection: pg_extensions.connection | None = None
 
     @cached_property
     def _pg_config(self) -> PostgresConfig:
@@ -103,11 +111,12 @@ class PostgresBase:
 
     def _connect_options(self) -> str | None:
         """Return psycopg2 connection `options` string.
+
         Reader overrides this to inject connection-level settings.
         """
         return None
 
-    def _get_connection(self) -> Any:
+    def _get_connection(self) -> pg_extensions.connection:
         """Return a cached database connection, creating one if needed."""
         if self._connection is not None and not self._connection.closed:
             return self._connection
@@ -150,12 +159,15 @@ class PostgresBase:
 
     def _execute_with_retry[T](self, operation: Callable[..., T], *, retry: bool = True) -> T:
         """Run `operation(connection)` with one retry on `OperationalError`.
+
         Args:
             operation: Callable receiving a psycopg2 connection.
             retry: Whether to retry on `OperationalError`. Disable for
                 non-idempotent operations (e.g. writes) to avoid duplicates.
+
         Returns:
             Whatever `operation` returns on success.
+
         Raises:
             RuntimeError: If the retry is also exhausted.
         """

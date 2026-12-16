@@ -18,6 +18,7 @@
 
 import logging
 import os
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -26,34 +27,37 @@ logger = logging.getLogger(__name__)
 class HandlerApi:
     """Manages the OpenAPI specification endpoint."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.api_spec: str = ""
 
     def with_api_definition_loaded(self) -> "HandlerApi":
         """Load the OpenAPI specification from api.yaml file.
+
         Returns:
             The current instance with loaded API definition.
+
         Raises:
             RuntimeError: If loading or reading the API specification fails.
         """
-        project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
-        api_path = os.path.join(project_root, "api.yaml")
+        # Normalize ".." lexically without resolving deployment symlinks.
+        api_path = Path(os.path.abspath(__file__)).parents[2] / "api.yaml"  # noqa: PTH100
 
         try:
-            with open(api_path, "r", encoding="utf-8") as file:
+            with api_path.open(encoding="utf-8") as file:
                 self.api_spec = file.read()
 
             if not self.api_spec:
                 raise ValueError("API specification file is empty")
 
-            logger.debug("Loaded API definition.", extra={"api_path": api_path})
+            logger.debug("Loaded API definition.", extra={"api_path": str(api_path)})
             return self
         except (FileNotFoundError, PermissionError, ValueError) as exc:
-            logger.exception("Failed to load or read the API specification.", extra={"api_path": api_path})
+            logger.exception("Failed to load or read the API specification.", extra={"api_path": str(api_path)})
             raise RuntimeError("API specification initialization failed") from exc
 
     def get_api(self) -> dict[str, Any]:
         """Return the OpenAPI specification.
+
         Returns:
             API Gateway response with OpenAPI spec.
         """
@@ -66,6 +70,7 @@ class HandlerApi:
 
     def get_docs(self) -> dict[str, Any]:
         """Return a Swagger UI HTML page for browsing the API spec.
+
         Returns:
             API Gateway response with Swagger UI HTML page.
         """

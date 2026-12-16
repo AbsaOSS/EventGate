@@ -18,8 +18,8 @@
 
 import json
 import logging
-import os
 import re
+from pathlib import Path
 from typing import Any
 
 from boto3.resources.base import ServiceResource
@@ -35,23 +35,27 @@ TopicKeyMap = dict[str, str]
 
 def load_config(conf_dir: str) -> dict[str, Any]:
     """Load the main configuration from config.json.
+
     Args:
         conf_dir: Path to the configuration directory.
+
     Returns:
         Parsed configuration dictionary.
     """
-    config_path = os.path.join(conf_dir, "config.json")
-    with open(config_path, "r", encoding="utf-8") as file:
+    config_path = Path(conf_dir) / "config.json"
+    with config_path.open(encoding="utf-8") as file:
         config: dict[str, Any] = json.load(file)
-    logger.debug("Loaded main configuration.", extra={"config_path": config_path})
+    logger.debug("Loaded main configuration.", extra={"config_path": str(config_path)})
     return config
 
 
 def _load_json_from_path(path: str, aws_s3: ServiceResource) -> dict[str, Any]:
     """Load JSON data from either S3 (`s3://...`) or local file path.
+
     Args:
         path: JSON source path.
         aws_s3: Boto3 S3 resource used for S3-backed paths.
+
     Returns:
         Parsed JSON object.
     """
@@ -63,7 +67,7 @@ def _load_json_from_path(path: str, aws_s3: ServiceResource) -> dict[str, Any]:
         s3_object = bucket.Object(bucket_object_key)
         return json.loads(s3_object.get()["Body"].read().decode("utf-8"))
 
-    with open(path, "r", encoding="utf-8") as file:
+    with Path(path).open(encoding="utf-8") as file:
         return json.load(file)
 
 
@@ -72,11 +76,14 @@ def _compile_topic_patterns(
     user_constraints: dict[str, dict[str, list[str]]],
 ) -> dict[str, FieldPatterns]:
     """Compile regex pattern strings into `re.Pattern` objects.
+
     Args:
         topic: Topic name.
         user_constraints: Per-user field constraint mapping with raw pattern strings.
+
     Returns:
         Same structure with pattern strings replaced by compiled `re.Pattern` objects.
+
     Raises:
         ValueError: If a pattern string is not a valid regular expression.
     """
@@ -90,8 +97,7 @@ def _compile_topic_patterns(
                     compiled_patterns.append(re.compile(pattern))
                 except re.error as exc:
                     raise ValueError(
-                        f"Topic '{topic}', user '{user}', field '{field}': "
-                        f"invalid regex pattern '{pattern}': {exc}."
+                        f"Topic '{topic}', user '{user}', field '{field}': invalid regex pattern '{pattern}': {exc}."
                     ) from exc
             compiled_fields[field] = compiled_patterns
         compiled[user] = compiled_fields
@@ -100,11 +106,14 @@ def _compile_topic_patterns(
 
 def _normalize_access_config(access_data: dict[str, Any]) -> TopicAccessMap:
     """Normalize access config to unified internal format.
+
     Converts the legacy list format (`["user1", "user2"]`) to the dict
     format (`{"user1": {}, "user2": {}}`) so that all downstream code
     can rely on a single structure.
+
     Args:
         access_data: Parsed JSON from access config file (mixed list/dict values).
+
     Returns:
         Normalized mapping: `{topic: {user: {restricted_field: [compiled_patterns]}}}` .
     """
@@ -134,9 +143,11 @@ def _normalize_access_config(access_data: dict[str, Any]) -> TopicAccessMap:
 
 def load_access_config(config: dict[str, Any], aws_s3: ServiceResource) -> TopicAccessMap:
     """Load access control configuration from S3 or a local file.
+
     Args:
         config: Main configuration dict (must contain `access_config` key).
         aws_s3: Boto3 S3 resource for loading from S3 paths.
+
     Returns:
         Normalized mapping of topic names to per-user permission constraints.
     """
@@ -150,8 +161,10 @@ def load_access_config(config: dict[str, Any], aws_s3: ServiceResource) -> Topic
 
 def _validate_topic_keys_config(topic_key_data: dict[str, Any]) -> None:
     """Validate topic key mapping config.
+
     Args:
         topic_key_data: Parsed JSON mapping of topic to event property name.
+
     Returns:
         None
     Raises:
@@ -165,9 +178,11 @@ def _validate_topic_keys_config(topic_key_data: dict[str, Any]) -> None:
 
 def load_topic_keys_config(config: dict[str, Any], aws_s3: ServiceResource) -> TopicKeyMap:
     """Load topic key configuration from S3 or a local file.
+
     Args:
         config: Main configuration dict. If `topic_keys_config` is absent, returns empty mapping.
         aws_s3: Boto3 S3 resource for loading from S3 paths.
+
     Returns:
         Mapping of topic name to message property used as Kafka key.
     """
@@ -186,8 +201,10 @@ def load_topic_keys_config(config: dict[str, Any], aws_s3: ServiceResource) -> T
 
 def load_topic_names(conf_dir: str) -> list[str]:
     """Discover topic names from the topic_schemas directory.
+
     Args:
         conf_dir: Path to the configuration directory.
+
     Returns:
         List of topic name strings.
     """
@@ -197,13 +214,13 @@ def load_topic_names(conf_dir: str) -> list[str]:
         "test.json": TOPIC_TEST,
         "status_change.json": TOPIC_STATUS_CHANGE,
     }
-    schemas_dir = os.path.join(conf_dir, "topic_schemas")
+    schemas_dir = Path(conf_dir) / "topic_schemas"
     topics: list[str] = []
 
     for filename, topic_name in filename_to_topic.items():
-        schema_path = os.path.join(schemas_dir, filename)
-        if os.path.isfile(schema_path):
+        schema_path = schemas_dir / filename
+        if schema_path.is_file():
             topics.append(topic_name)
 
-    logger.debug("Discovered topics.", extra={"topic_count": len(topics), "schemas_dir": schemas_dir})
+    logger.debug("Discovered topics.", extra={"topic_count": len(topics), "schemas_dir": str(schemas_dir)})
     return topics

@@ -16,7 +16,6 @@
 
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Dict
 
 import psycopg2
@@ -35,7 +34,7 @@ def _fetch_job_row(conn: Any, job_id: str) -> dict[str, Any] | None:
         row = cursor.fetchone()
     if row is None:
         return None
-    return dict(zip(columns, row))
+    return dict(zip(columns, row, strict=True))
 
 
 class TestStatusChangeJobCreatedAndStarted:

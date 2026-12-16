@@ -1,0 +1,39 @@
+#
+# Copyright 2026 ABSA Group Limited
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Setup Python Environment
+description: Install the pinned uv and synchronize the locked project environment.
+
+inputs:
+  install-dev:
+    description: Whether to install development dependencies ("true" or "false").
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Install uv
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      with:
+        version: "0.13.9"
+        require-checksums: "true"
+        enable-cache: "true"
+        cache-dependency-glob: "uv.lock"
+
+    - name: Synchronize dependencies
+      shell: bash
+      env:
+        UV_MALWARE_CHECK: "1"
+      run: uv sync --locked ${{ inputs.install-dev == 'true' && '--dev' || '--no-dev' }}

@@ -32,7 +32,7 @@ Python style
 - All imports at top of file (never inside functions)
 - Apache 2.0 license header in every .py file (including `__init__.py`)
 - Docstrings must start with a short summary line
-- No blank lines between docstring sections (summary, Args, Returns, Raises)
+- Follow Ruff's Google docstring convention, including required blank lines after summaries and between sections
 - Use single backticks in docstrings (`value`), never double backticks (`` ``value`` ``)
 - Do not use `# -----------` separator comments to divide sections
 - End all log messages with a period: `logger.info("Message.")`
@@ -62,16 +62,25 @@ Testing
 - No real API/DB calls in unit tests
 - Use `mocker.patch("module.dependency")` or `mocker.patch.object(Class, "method")`
 - Assert pattern: `assert expected == actual`
-- Pylint is disabled for `tests/`. Do not add any `# pylint: disable=...` comments in test files
+- Ruff lint/format applies fully to `src/`; tests receive correctness-only lint (`F,E9,B`), without production formatting, typing, or docstring gates
+- Do not mass-format tests or introduce obsolete tool suppression comments
 - Keep tests minimal: only the most direct cases per behavior; no exhaustive parametrization, no tests of dataclass defaults, or duplicates of cases covered at another layer
 - Do not repeat a unit-covered case in integration tests
 
 Quality gates (run after changes, fix only if below threshold)
 - Run all quality gates at once: `make qa`
 - Once a quality gate passes, do not re-run it in different scenarios
+- CI uses `make -k qa` to collect independent failures; QA never fixes source or rewrites the lock
+- Required gates: Ruff lint/security/complexity (maximum 10), production format check, mypy, unit coverage (90% of `src`), Docker/Flyway integrations, and lock consistency
+- Use explicit `make lint-fix` / `make format-fix` for fixes; keep justified exceptions narrowly scoped and document complexity follow-ups
+- `make audit` runs `uv audit --locked` separately; the PR/weekly CI audit is non-blocking, not a required QA prerequisite
 
 Dependencies
-- Two requirements files: `requirements.txt` (prod/Docker only) and `requirements-dev.txt` (extends prod with test and lint tools)
+- `pyproject.toml` declares pinned runtime dependencies and a dev group; commit `uv.lock` with dependency changes
+- Use uv >=0.13.7,<0.14 (CI/build pin 0.13.9), Python 3.13 from `.python-version`, and `make install` (`uv sync --locked`)
+- Run tools with `uv run --locked`; use `make lock` for intentional dependency changes, never `--frozen` to hide a stale lock
+- Use source-built `psycopg2` only; compiler/libpq headers and `pg_config` are required (do not add overlapping `psycopg2-binary`)
+- Docker generates a temporary locked runtime-only export and uses uv target installation; preserve native Kafka Kerberos/GSSAPI compilation, certificate trust, and Lambda layout
 
 Git workflow
 - Do NOT create git commits; committing is the developer's responsibility

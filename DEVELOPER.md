@@ -1,256 +1,122 @@
 # EventGate for Developers
 
-- [Get Started](#get-started)
-- [Set Up Python Environment](#set-up-python-environment)
-- [Run Pylint Tool Locally](#run-pylint-tool-locally)
-- [Run Black Tool Locally](#run-black-tool-locally)
-- [Run mypy Tool Locally](#run-mypy-tool-locally)
-- [Run Unit Test Locally](#run-unit-test-locally)
-- [Code Coverage](#code-coverage)
-- [Run Integration Test Locally](#run-integration-test-locally)
-- [Run All Quality Gates](#run-all-quality-gates)
+- [Setup](#setup)
+- [Commands](#commands)
+- [Quality and Test Policy](#quality-and-test-policy)
+- [Dependencies and Audit](#dependencies-and-audit)
+- [Integration Tests](#integration-tests)
+- [Production Packaging](#production-packaging)
+- [Logging Conventions](#logging-conventions)
 
-## Get Started
+## Setup
 
-Clone the repository and navigate to the project directory:
+Prerequisites:
+
+- Make and [uv](https://docs.astral.sh/uv/getting-started/installation/) **>=0.13.7,<0.14**; CI and Docker pin uv **0.13.9**.
+- Python **3.13**, selected by `.python-version`; uv downloads it if needed.
+- A C compiler, libpq headers and `pg_config` on `PATH` for source-built `psycopg2`.
+- For integrations and full QA: running Docker and Flyway CLI on `PATH`. CI uses Flyway **13.3.0** Community and Java **21**; use Flyway's bundled Java runtime or Java 21.
+
+Install native prerequisites on Ubuntu:
+
+```shell
+sudo apt-get update
+sudo apt-get install -y build-essential libpq-dev
+```
+
+uv-managed Python includes its development headers. If you use a system-installed Python instead, install headers matching that interpreter.
+
+On macOS, with Homebrew installed, install Xcode command-line tools if needed, then expose libpq:
+
+```shell
+brew install libpq
+export PATH="$(brew --prefix libpq)/bin:$PATH"
+```
+
+After checking `pg_config --version`, set up the project:
 
 ```shell
 git clone https://github.com/AbsaOSS/EventGate.git
 cd EventGate
+make install
 ```
 
-### Project Structure
-EventGate ships two Lambda functions:
-- **Event Gate Lambda** (`src/event_gate_lambda.py`) — the main API surface. Serves the OpenAPI spec, token provider redirect, health check, topic schema catalogue, and event ingestion (`POST /topics/{topicName}`).
-- **Event Stats Lambda** (`src/event_stats_lambda.py`) — serves read-only queries via `POST /stats/{topicName}` with filtering, sorting, and cursor-based pagination backed by PostgreSQL.
+Make runs tools through uv, so no environment activation is needed.
 
-## Prerequisites
-- Python 3.13 (current required runtime)
-- Docker (for local integration tests using testcontainers)
-- Flyway CLI 13.x, Community edition (for local integration tests).
-  Requires a JDK 17+ (CI uses temurin 21). See [database/README.md](database/README.md).
+## Commands
 
-## Set Up Python Environment
-```shell
-python3 -m venv .venv
-source .venv/bin/activate
-pip3 install -r requirements-dev.txt
-```
+Run from the repository root. Bare `make` shows the same help as `make help`.
 
-## Run Pylint Tool Locally
+| Command | Purpose |
+|---|---|
+| `make help` | List available commands |
+| `make install` | Synchronize `.venv` with locked runtime and dev dependencies |
+| `make qa` | Run lint, format, typing, unit coverage, integrations and lock checks |
+| `make lint` | Ruff on `src`, including security/complexity; correctness lint on `tests` |
+| `make format` | Check `src` formatting without rewriting it |
+| `make typecheck` | Run production-only mypy checks |
+| `make unit-test` | Unit tests with at least **90% coverage of `src`** |
+| `make integration-test` | Docker-backed tests with Flyway migrations |
+| `make lock-check` | Check manifest/lock consistency without rewriting the lock |
+| `make audit` | Audit locked runtime and dev dependencies, separately from QA |
+| `make lint-fix` | Modify source/tests with safe Ruff fixes |
+| `make format-fix` | Reformat `src` only |
+| `make fix` | Run lint fixes, then formatting only if lint fixes succeed |
+| `make lock` | Resolve dependency declarations and update `uv.lock` |
 
-This project uses the Pylint tool for static code analysis. Pylint analyzes your code without actually running it. It checks for errors, enforces coding standards, looks for code smells, etc.
+QA uses locked tools and never rewrites tracked source or `uv.lock`. `make qa` stops on failure; CI uses `make -k qa` to collect independent failures.
 
-Pylint displays a global evaluation score for the code, rated out of a maximum score of 10.0. We aim to keep our code quality above 9.5.
+## Quality and Test Policy
 
-### Run Pylint
-Run Pylint on all files currently tracked by Git in the project.
-```shell
-pylint $(git ls-files '*.py')
-```
+- Production Ruff targets Python 3.13, 120-character lines, Google-style docstrings, security (`S`) and complexity (`C90`, maximum **10**). Docstring summaries and sections require the appropriate blank lines.
+- Tests receive correctness-only lint (`F,E9,B`), not production formatting, annotation, docstring or mypy requirements. Do not mass-format tests. mypy's production settings, including missing-import handling, live in `pyproject.toml`.
+- Unit tests mock external services: no real API/database calls. Do not duplicate unit-covered cases in integrations. The **90% unit coverage** threshold is configured in `pyproject.toml`; integration coverage does not replace it.
 
-To run Pylint on a specific file, follow the pattern `pylint <path_to_file>/<name_of_file>.py`.
-
-Example:
-```shell
-pylint src/event_gate_lambda.py
-``` 
-
-## Run Black Tool Locally
-This project uses the [Black](https://github.com/psf/black) tool for code formatting.
-Black aims for consistency, generality, readability, and reducing git diffs.
-The coding style used can be viewed as a strict subset of PEP 8.
-
-The project root file `pyproject.toml` defines the Black tool configuration.
-In this project, we are accepting a line length of 120 characters.
-
-Follow these steps to format your code with Black locally:
-
-### Run Black
-Run Black on all files currently tracked by Git in the project.
-```shell
-black $(git ls-files '*.py')
-```
-
-To run Black on a specific file, follow the pattern `black <path_to_file>/<name_of_file>.py`.
-
-Example:
-```shell
-black src/writers/writer_kafka.py
-``` 
-
-### Expected Output
-This is the console's expected output example after running the tool:
-```
-All done! ✨ 🍰 ✨
-1 file reformatted.
-```
-
-## Run mypy Tool Locally
-
-This project uses the [mypy](https://mypy.readthedocs.io/en/stable/) tool, a static type checker for Python.
-
-> Type checkers help ensure that you correctly use variables and functions in your code.
-> With mypy, add type hints (PEP 484) to your Python programs,
-> and mypy will warn you when you use those types incorrectly.
-mypy configuration is in `pyproject.toml` file.
-
-Follow these steps to type-check your code with mypy locally:
-
-### Run mypy
-
-Run mypy on all files in the project.
-```shell
-mypy .
-```
-
-To run mypy on a specific file, follow the pattern `mypy <path_to_file>/<name_of_file>.py --check-untyped-defs`.
-
-Example:
-```shell
-mypy src/handlers/handler_token.py
-```
-
-## Run Unit Test Locally
-
-Unit tests are written using pytest. To run the tests, use the following command:
+For a focused test or an HTML coverage report:
 
 ```shell
-pytest tests/unit/
+uv run --locked pytest tests/unit/writers/test_writer_kafka.py
+uv run --locked pytest tests/unit/ --cov=src --cov-report=term-missing --cov-report=html
 ```
 
-This will execute all unit tests located in the tests/unit/ directory.
+Open `htmlcov/index.html` for the HTML report.
 
-### Focused / Selective Test Runs
-Run a single test file:
-```shell
-pytest tests/unit/writers/test_writer_kafka.py
-```
-Filter by keyword expression:
-```shell
-pytest -k kafka
-```
-Run a single test function (node id):
-```shell
-pytest tests/unit/writers/test_writer_eventbridge.py::test_write_success
-```
+## Dependencies and Audit
 
-## Code Coverage
-
-Code coverage is collected using the pytest-cov coverage tool. To run the tests and collect coverage information, use the following command:
+Declare runtime packages in `[project.dependencies]` and dev/test tools in `[dependency-groups.dev]` of `pyproject.toml`. After editing declarations:
 
 ```shell
-pytest --cov=. -v tests/unit/ --cov-fail-under=90 --cov-report=html
+make lock
+make install
+make qa
 ```
 
-This will execute all tests in the tests directory and generate a code coverage report with missing line details and enforce a minimum 90% threshold.
+Commit **`pyproject.toml` and `uv.lock` together**. Runtime versions are exactly pinned: change the pin before regenerating the lock. Dependabot manages uv dependency and pinned CI action updates. Locked commands reject stale metadata; do not substitute `--frozen` for `--locked`.
 
-Open the HTML coverage report:
-```shell
-open htmlcov/index.html
-```
+Run `make audit` to check runtime and development dependencies for known vulnerabilities. Auditing runs separately from required QA and is advisory in CI.
 
-## Run Integration Test Locally
+## Integration Tests
 
-Integration tests validate EventGate against real service dependencies using testcontainers-python.
+Start Docker and ensure `flyway` is available on `PATH`, then run `make integration-test`. Tests create their own PostgreSQL and Kafka containers and apply database migrations; no manual database setup is needed. See [database setup](database/README.md#local-setup) for standalone database development.
 
-### Integration Test Approach
+## Production Packaging
 
-EventGate uses a **direct invocation approach** for integration testing:
-- **Lambda handler is called directly** in Python (not run in a container)
-- **External dependencies run in Docker containers**: Kafka, PostgreSQL, LocalStack (EventBridge)
-- **Mock JWT provider runs in-process** as a background thread (no container)
-- Test configuration is dynamically generated and injected via environment variables
-
-### Prerequisites
-- Docker running (Docker Desktop on macOS/Windows, or Docker Engine on Linux)
-- Python 3.13 with dependencies installed
-
-When using colima on macOS, set the following environment variables before running tests:
-```shell
-export DOCKER_HOST=unix://$HOME/.colima/default/docker.sock
-export TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock
-```
-
-### Run Integration Tests
-
-Containers start and stop automatically:
-```shell
-pytest tests/integration/ -v
-```
-
-With detailed logging:
-```shell
-pytest tests/integration/ -v --log-cli-level=INFO
-```
-
-### Run Specific Integration Tests
-
-Run a single test file:
-```shell
-pytest tests/integration/test_health_endpoint.py -v
-```
-
-Run a specific test function:
-```shell
-pytest tests/integration/test_topics_endpoint.py::TestPostEventEndpoint::test_post_event_with_valid_token_returns_202 -v
-```
-
-### Troubleshooting
-
-If containers fail to start, check Docker is running:
-```shell
-docker info
-```
-
-If image pulls fail with TLS or timeout errors, pre-pull the required images manually:
-```shell
-docker pull testcontainers/ryuk:0.8.1
-docker pull postgres:16
-docker pull confluentinc/cp-kafka:7.6.0
-docker pull localstack/localstack:latest
-```
-
-View container logs in pytest output by increasing log level:
-```shell
-pytest tests/integration/ -v --log-cli-level=DEBUG
-```
+The [Dockerfile](Dockerfile) builds the ARM64 Python 3.13 Lambda image using locked runtime dependencies, without development tools. Kafka and PostgreSQL drivers build from source. See the Dockerfile for certificate and SASL build arguments.
 
 ## Logging Conventions
 
-Logging is structured. `src/utils/observability.py` attaches the AWS Lambda Powertools JSON handler to the root logger, so modules keep using the standard library logger and inherit the format, the Lambda execution context and the request correlation id.
+Use `logging.getLogger(__name__)`. `src/utils/observability.py` installs the AWS Lambda Powertools JSON handler on the root logger, providing Lambda and request context. See [logging and correlation](README.md#logging--correlation) for operational details.
 
-```python
-import logging
+- Use constant messages ending with a period; put variable data in `extra`, e.g. `logger.warning("Request rejected: unknown topic.", extra={"known_topics": sorted(known_topics)})`.
+- Do not repeat `topic`, `user`, `resource`, `http_method`, `correlation_id` or Lambda context in `extra`; `bind_request_context()` and `append_request_context()` bind them per request.
+- Every non-2xx response has exactly one cause log. `dispatch_request()` emits one `INFO` outcome (`Request completed.`) per request; handlers attach outcome fields with `append_request_context()` instead of emitting their own.
+- Every failed request has one aggregated `ERROR`; per-writer details use `WARNING` with `exc_info=True` so errors count failed requests, not individual writers.
+- Levels: `TRACE` payloads, `DEBUG` steps, `INFO` outcomes, `WARNING` rejections/soft failures, `ERROR` actionable failures.
+- Never log tokens, passwords or full payloads outside `TRACE`. Use `log_payload_at_trace()` for payload redaction and size capping.
+- Use `logger.exception()` only inside `except`; elsewhere pass the captured exception as `exc_info=exc`.
+- Use millisecond duration keys: `duration_ms`, `writer_duration_ms`, `query_duration_ms`.
 
-logger = logging.getLogger(__name__)
-```
-
-Rules:
-
-- The message is a constant sentence ending with a period. Variable data goes into `extra`, never into the sentence.
-  ```python
-  logger.warning("Request rejected: unknown topic.", extra={"known_topics": sorted(known_topics)})
-  ```
-- Do not add `topic`, `user`, `resource`, `http_method`, `correlation_id` or the Lambda context to `extra`; they are bound once per request by `bind_request_context()` and `append_request_context()`.
-- Every non-2xx response must produce exactly one log line explaining the cause.
-- Every request produces exactly one `INFO` line: `Request completed.`, emitted by `dispatch_request()`. Handlers do not emit their own `INFO` outcome lines; they attach outcome fields with `append_request_context()` (e.g. `writers_ok`, `message_key`, `row_count`) so the completion line carries them.
-- Every failed request produces exactly one `ERROR` record (the aggregated dispatch failure); per-writer failure detail is logged at `WARNING`. This keeps `level = "ERROR"` metric filters counting failures, not log lines. The per-writer `WARNING` carries `exc_info=True`, because the aggregated `ERROR` is emitted outside the `except` block and can no longer reach the traceback.
-- Levels: `TRACE` payloads, `DEBUG` steps, `INFO` request outcomes, `WARNING` rejected requests and soft failures, `ERROR` failures that need action. See the level table in [README](./README.md#logging--correlation).
-- Never log tokens, passwords or full message payloads outside `TRACE`. `TRACE` payload logging goes through `log_payload_at_trace()`, which redacts and size caps the payload.
-- `logger.exception()` is only valid inside an `except` block. Outside one, pass the captured exception: `logger.error("...", exc_info=exc)`.
-- Durations are logged as milliseconds with an explicit key (`duration_ms`, `writer_duration_ms`, `query_duration_ms`).
-
-Assert on structured fields in tests, not on formatted strings:
-
-```python
-def test_rejects_unknown_topic(caplog):
-    caplog.set_level(logging.WARNING)
-    ...
-    assert "Request rejected: unknown topic." == caplog.records[-1].message
-```
-
-Keys bound with `append_request_context()` live on the Powertools formatter rather than on the `LogRecord`. To assert on them, render the record with the Powertools logger (`registered_formatter` exists only there, not on a `logging.getLogger()` instance):
+Test structured fields rather than formatted strings. Fields bound with `append_request_context()` live on the Powertools formatter, not the `LogRecord`; render the captured record to inspect them:
 
 ```python
 from src.utils.observability import logger as powertools_logger
@@ -258,13 +124,3 @@ from src.utils.observability import logger as powertools_logger
 payload = json.loads(powertools_logger.registered_formatter.format(caplog.records[-1]))
 assert "run-42" == payload["correlation_id"]
 ```
-
-## Run All Quality Gates
-
-Run Black, Pylint, mypy, unit tests (with coverage), and integration tests in a single command:
-
-```shell
-make qa
-```
-
-The command executes each gate in order and stops on first failure. Individual targets are also available (e.g., `make black`, `make pylint`, `make pytest-unit`).

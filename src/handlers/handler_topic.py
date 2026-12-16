@@ -18,8 +18,8 @@
 
 import json
 import logging
-import os
 import time
+from pathlib import Path
 from typing import Any
 
 import jwt
@@ -47,7 +47,7 @@ class HandlerTopic:
         aws_s3: ServiceResource,
         handler_token: HandlerToken,
         writers: dict[str, Writer],
-    ):
+    ) -> None:
         self.config = config
         self.aws_s3 = aws_s3
         self.handler_token = handler_token
@@ -58,6 +58,7 @@ class HandlerTopic:
 
     def with_load_access_config(self) -> "HandlerTopic":
         """Load access control configuration from S3 or local file.
+
         Returns:
             The current instance with loaded access config.
         """
@@ -66,19 +67,20 @@ class HandlerTopic:
 
     def with_load_topic_schemas(self) -> "HandlerTopic":
         """Load topic schemas from configuration files.
+
         Returns:
             The current instance with loaded topic schemas.
         """
-        topic_schemas_dir = os.path.join(CONF_DIR, "topic_schemas")
-        logger.debug("Loading topic schemas.", extra={"topic_schemas_dir": topic_schemas_dir})
+        topic_schemas_dir = Path(CONF_DIR) / "topic_schemas"
+        logger.debug("Loading topic schemas.", extra={"topic_schemas_dir": str(topic_schemas_dir)})
 
-        with open(os.path.join(topic_schemas_dir, "runs.json"), "r", encoding="utf-8") as file:
+        with (topic_schemas_dir / "runs.json").open(encoding="utf-8") as file:
             self.topics[TOPIC_RUNS] = json.load(file)
-        with open(os.path.join(topic_schemas_dir, "dlchange.json"), "r", encoding="utf-8") as file:
+        with (topic_schemas_dir / "dlchange.json").open(encoding="utf-8") as file:
             self.topics[TOPIC_DLCHANGE] = json.load(file)
-        with open(os.path.join(topic_schemas_dir, "test.json"), "r", encoding="utf-8") as file:
+        with (topic_schemas_dir / "test.json").open(encoding="utf-8") as file:
             self.topics[TOPIC_TEST] = json.load(file)
-        with open(os.path.join(topic_schemas_dir, "status_change.json"), "r", encoding="utf-8") as file:
+        with (topic_schemas_dir / "status_change.json").open(encoding="utf-8") as file:
             self.topics[TOPIC_STATUS_CHANGE] = json.load(file)
 
         logger.debug("Loaded topic schemas.", extra={"topics": sorted(self.topics)})
@@ -86,6 +88,7 @@ class HandlerTopic:
 
     def with_load_topic_keys_config(self) -> "HandlerTopic":
         """Load topic key mapping configuration from S3 or local file.
+
         Returns:
             The current instance with loaded topic key config.
         """
@@ -94,6 +97,7 @@ class HandlerTopic:
 
     def get_topics_list(self) -> dict[str, Any]:
         """Return the list of available topics.
+
         Returns:
             API Gateway response with topic list.
         """
@@ -106,8 +110,10 @@ class HandlerTopic:
 
     def handle_request(self, event: dict[str, Any]) -> dict[str, Any]:
         """Handle GET/POST requests for /topics/{topic_name} resource.
+
         Args:
             event: The API Gateway event containing path parameters, method, body, and headers.
+
         Returns:
             API Gateway response.
         """
@@ -142,8 +148,10 @@ class HandlerTopic:
 
     def _get_topic_schema(self, topic_name: str) -> dict[str, Any]:
         """Return the JSON schema for a specific topic.
+
         Args:
             topic_name: The topic whose schema is requested.
+
         Returns:
             API Gateway response with topic schema or error.
         """
@@ -161,12 +169,15 @@ class HandlerTopic:
 
     def _post_topic_message(self, topic_name: str, topic_message: dict[str, Any], token_encoded: str) -> dict[str, Any]:
         """Validate auth and schema; dispatch message to all writers.
+
         Args:
             topic_name: Target topic name.
             topic_message: JSON message payload.
             token_encoded: Encoded bearer JWT token string.
+
         Returns:
             API Gateway response indicating success or failure.
+
         Raises:
             RuntimeError: If access configuration is not loaded.
             jwt.PyJWTError: If token decoding fails.
@@ -259,10 +270,12 @@ class HandlerTopic:
         message_key: str,
     ) -> tuple[list[str], list[dict[str, str]]]:
         """Dispatch a message to every configured writer, collecting per-writer outcomes.
+
         Args:
             topic_name: Target topic name.
             topic_message: Message payload.
             message_key: Resolved transport key.
+
         Returns:
             Tuple of (writers_ok, errors) where `writers_ok` lists the writers that accepted the
             message and `errors` holds one entry per failing writer.
@@ -302,9 +315,11 @@ class HandlerTopic:
 
     def _resolve_authorized_user(self, topic_name: str, user: str | None) -> str | None:
         """Match a token user to a configured user for a topic, ignoring case.
+
         Args:
             topic_name: Target topic name.
             user: User identifier from the token `sub` claim.
+
         Returns:
             The configured username (original casing) when authorized, otherwise `None`.
         """
@@ -324,10 +339,12 @@ class HandlerTopic:
         message: dict[str, Any],
     ) -> tuple[bool, str | None]:
         """Check message fields against the user's permission constraints.
+
         Args:
             topic_name: Target topic name.
             user: Authenticated user.
             message: Message payload to validate.
+
         Returns:
             Tuple of (allowed, error_message). `error_message` is `None` when allowed.
         """
@@ -346,9 +363,11 @@ class HandlerTopic:
 
     def _resolve_message_key(self, topic_name: str, message: dict[str, Any]) -> str:
         """Resolve topic key value from message using configured field mapping.
+
         Args:
             topic_name: Target topic name.
             message: Topic payload.
+
         Returns:
             String key value for writers, or empty string when no key is configured/resolvable.
         """

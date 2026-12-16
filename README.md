@@ -177,16 +177,9 @@ fields @timestamp, topic, user, message
 
 ## Local Development & Testing
 
-| Purpose                       | Relative link                                                         |
-|-------------------------------|-----------------------------------------------------------------------|
-| Get started                   | [Get Started](./DEVELOPER.md#get-started)                             |
-| Python environment setup      | [Set Up Python Environment](./DEVELOPER.md#set-up-python-environment) |
-| Static code analysis (Pylint) | [Run Pylint Tool Locally](./DEVELOPER.md#run-pylint-tool-locally)     |
-| Formatting (Black)            | [Run Black Tool Locally](./DEVELOPER.md#run-black-tool-locally)       |
-| Type checking (mypy)          | [Run mypy Tool Locally](./DEVELOPER.md#run-mypy-tool-locally)         |
-| Unit tests                    | [Run Unit Test Locally](./DEVELOPER.md#run-unit-test-locally)         |
-| Code coverage                 | [Code Coverage](./DEVELOPER.md#code-coverage)                         |
-| Integration tests             | [Run Integration Test Locally](./DEVELOPER.md#run-integration-test-locally) |
+Use Python 3.13 and follow the [developer setup](./DEVELOPER.md#setup), then run `make install`
+and `make qa`. Bare `make` or `make help` lists available targets; the developer guide's
+[command table](./DEVELOPER.md#commands) explains checks, fixes and dependency management.
 
 ## Security & Authorization
 - JWT tokens must be RS256 signed; current and previous public keys are fetched at cold start from `token_public_keys_url` as DER base64 values (list `keys[*].key`, with single-key fallback `{ "key": "..." }`).

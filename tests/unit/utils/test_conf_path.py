@@ -33,6 +33,25 @@ def test_env_var_valid_directory(monkeypatch):
         assert invalid is None
 
 
+def test_resolve_conf_dir_preserves_lexical_root(tmp_path, monkeypatch):
+    project_root = tmp_path / "project"
+    (project_root / "src" / "utils").mkdir(parents=True)
+    (project_root / "conf").mkdir()
+    linked_root = tmp_path / "linked_project"
+    linked_root.symlink_to(project_root, target_is_directory=True)
+    monkeypatch.delenv("CONF_DIR", raising=False)
+    monkeypatch.setattr(
+        conf_path_module,
+        "__file__",
+        str(linked_root / "src" / "utils" / ".." / "utils" / "conf_path.py"),
+    )
+
+    conf_dir, invalid = conf_path_module.resolve_conf_dir()
+
+    assert str(linked_root / "conf") == conf_dir
+    assert invalid is None
+
+
 def test_env_var_invalid_directory_falls_back_parent(monkeypatch):
     missing_path = "/nonexistent/path/xyz_does_not_exist"
     monkeypatch.setenv("CONF_DIR", missing_path)

@@ -18,8 +18,8 @@
 
 import json
 import logging
-from datetime import datetime, timezone
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from src.writers.writer import HealthCheckError
@@ -32,8 +32,10 @@ class HealthCheckable(Protocol):
 
     def check_health(self) -> str | None:
         """Check dependency health.
+
         Returns:
             `None` when healthy, a descriptive string when intentionally disabled.
+
         Raises:
             HealthCheckError: If the dependency is unhealthy.
         """
@@ -43,11 +45,12 @@ class HandlerHealth:
     """Manages service health checks and dependency status monitoring."""
 
     def __init__(self, dependencies: Mapping[str, HealthCheckable]) -> None:
-        self.start_time: datetime = datetime.now(timezone.utc)
+        self.start_time: datetime = datetime.now(UTC)
         self.dependencies = dependencies
 
     def get_health(self) -> dict[str, Any]:
         """Check service health and return status.
+
         Returns:
             API Gateway response with health status.
             200 when all dependencies are healthy, 503 otherwise.
@@ -65,7 +68,7 @@ class HandlerHealth:
                 failures[name] = str(exc)
                 statuses[name] = str(exc)
 
-        uptime_seconds = int((datetime.now(timezone.utc) - self.start_time).total_seconds())
+        uptime_seconds = int((datetime.now(UTC) - self.start_time).total_seconds())
 
         if not failures:
             logger.debug("Health check passed.", extra={"dependencies": statuses})

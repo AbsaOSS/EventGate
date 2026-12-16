@@ -1,10 +1,65 @@
-[tool.black]
+[project]
+name = "eventgate"
+version = "1.5.0"
+requires-python = ">=3.13"
+dependencies = [
+    "aws-lambda-powertools==3.41.0",
+    "cryptography==51.0.1",
+    "jsonschema==4.26.0",
+    "PyJWT==2.15.1",
+    "requests==2.34.2",
+    "boto3==1.44.23",
+    "botocore==1.44.23",
+    "aiosql==16.2",
+    "confluent-kafka==2.16.2",
+    "psycopg2==2.9.13",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "pytest-cov==7.1.0",
+    "pytest-mock==3.17.0",
+    "mypy==2.4.1",
+    "moto[s3,secretsmanager,events]==5.2.7",
+    "testcontainers==4.15.0",
+    "docker==7.2.0",
+    "ruff>=0.16.2",
+]
+
+[tool.uv]
+package = false
+required-version = ">=0.13.7,<0.14"
+no-binary-package = ["psycopg2"]
+
+[tool.ruff]
 line-length = 120
-target-version = ['py313']
-# force-exclude = '''test'''
+target-version = "py313"
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F", "I", "N", "UP", "S", "B", "A", "C4", "C90",
+    "D", "ANN", "DTZ", "T20", "SIM", "ARG", "PTH", "ERA", "PIE",
+    "PT", "RET", "RSE", "FLY", "PERF", "G", "LOG", "RUF",
+]
+ignore = [
+    "D100",  # Docstrings in public modules.
+    "D104",  # Docstrings in public packages (__init__.py).
+    "D107",  # Docstrings in __init__ methods.
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
 
 [tool.coverage.run]
 omit = ["tests/*"]
+
+[tool.coverage.report]
+fail_under = 90
+show_missing = true
 
 [tool.mypy]
 check_untyped_defs = true

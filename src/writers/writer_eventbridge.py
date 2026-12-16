@@ -19,7 +19,7 @@
 import json
 import logging
 import time
-from typing import Any, Optional
+from typing import Any
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
@@ -32,31 +32,35 @@ logger = logging.getLogger(__name__)
 
 class WriterEventBridge(Writer):
     """EventBridge writer for publishing events to AWS EventBridge.
+
     The boto3 EventBridge client is created on the first write() call.
     """
 
     def __init__(self, config: dict[str, Any]) -> None:
         super().__init__(config)
         # boto3 clients are generated dynamically, so no precise static type exists.
-        self._client: Optional[Any] = None
+        self._client: Any | None = None
         self._entries: list[dict[str, Any]] = []
         self.event_bus_arn: str = config.get("event_bus_arn", "")
         logger.debug("Initialized EventBridge writer.")
 
     def _format_failed_entries(self) -> str:
         """Format failed EventBridge entries for error message.
+
         Returns:
             JSON string of failed entries.
         """
         failed = [e for e in self._entries if "ErrorCode" in e or "ErrorMessage" in e]
         return json.dumps(failed) if failed else "[]"
 
-    def write(self, topic_name: str, message: dict[str, Any], message_key: str = "") -> None:
+    def write(self, topic_name: str, message: dict[str, Any], message_key: str = "") -> None:  # noqa: ARG002
         """Publish a message to EventBridge.
+
         Args:
             topic_name: Target EventBridge writer topic (destination) name.
             message: JSON-serializable payload to publish.
-            message_key: Optional transport key (unused by EventBridge).
+            message_key: Unused here; retained for keyword compatibility with the `Writer` interface.
+
         Raises:
             WriteError: If publishing fails.
         """
@@ -118,8 +122,10 @@ class WriterEventBridge(Writer):
 
     def check_health(self) -> str | None:
         """Check EventBridge writer health.
+
         Returns:
             `None` when healthy, `"not configured"` when intentionally disabled.
+
         Raises:
             HealthCheckError: If the EventBridge client cannot be initialized.
         """

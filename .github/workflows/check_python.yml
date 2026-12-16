@@ -1,0 +1,120 @@
+#
+# Copyright 2026 ABSA Group Limited
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Python Quality Gates
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: quality-gates-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  detect-py-changes:
+    name: Detect Python Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      any_python: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.python == 'true' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # paths-filter needs history to diff push events
+
+      - name: Filter changed paths
+        if: github.event_name != 'workflow_dispatch'
+        id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          token: ""   # use local git diff instead of the GitHub API
+          filters: |
+            python:
+              - '**/*.py'
+              - 'pyproject.toml'
+              - 'uv.lock'
+              - '.python-version'
+              - 'Makefile'
+              - 'database/**'
+              - 'flyway.toml'
+              - 'src/**/*.sql'
+              - 'conf/**/*.json'
+              - 'api.yaml'
+              - '.github/actions/setup-python-env/**'
+              - '.github/workflows/check_python.yml'
+
+  python-gates:
+    name: Python Gates
+    needs: detect-py-changes
+    if: needs.detect-py-changes.outputs.any_python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python
+        uses: ./.github/actions/setup-python-env
+        with:
+          install-dev: "true"
+
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Flyway
+        uses: red-gate/setup-flyway@9a1ebc94354865192ff1b9eae201bb933d9ea313
+        with:
+          version: '13.3.0'
+          edition: community
+          i-agree-to-the-eula: true
+
+      # -k runs every gate even when one fails, so one run reports all violations.
+      - name: Quality gates
+        run: make -k qa
+
+  # Single required check: skipped gates pass only when no Python-related file changed.
+  ci-success:
+    name: Python CI Success
+    needs: [ detect-py-changes, python-gates ]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Verify gate results
+        env:
+          CHANGES_RESULT: ${{ needs.detect-py-changes.result }}
+          GATES_RESULT: ${{ needs.python-gates.result }}
+          ANY_PYTHON: ${{ needs.detect-py-changes.outputs.any_python }}
+        run: |
+          expected=skipped
+          if [ "$ANY_PYTHON" = "true" ]; then expected=success; fi
+          if [ "$CHANGES_RESULT" != "success" ] || [ "$GATES_RESULT" != "$expected" ]; then
+            echo "::error::changes=$CHANGES_RESULT, python-gates=$GATES_RESULT (expected $expected)"
+            exit 1
+          fi

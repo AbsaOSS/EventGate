@@ -30,6 +30,7 @@ class HealthCheckError(Exception):
 
 class Writer(ABC):
     """Abstract base class for EventGate writers.
+
     All writers inherit from this class and implement the write() method.
     Writers use lazy initialization.
     """
@@ -40,10 +41,12 @@ class Writer(ABC):
     @abstractmethod
     def write(self, topic_name: str, message: dict[str, Any], message_key: str = "") -> None:
         """Publish a message to the target system.
+
         Args:
             topic_name: Target writer topic (destination) name.
             message: JSON-serializable payload to publish.
             message_key: Optional transport key for systems that support keyed messages.
+
         Raises:
             WriteError: If publishing fails.
         """
@@ -51,9 +54,11 @@ class Writer(ABC):
     @abstractmethod
     def check_health(self) -> str | None:
         """Check writer health and connectivity.
+
         Returns:
             `None` when the writer is configured and healthy.
             A descriptive string (e.g. `"not configured"`) when intentionally disabled.
+
         Raises:
             HealthCheckError: If the writer is configured but failing.
         """
