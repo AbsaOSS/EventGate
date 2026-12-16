@@ -30,7 +30,8 @@ from src.handlers.handler_topic import HandlerTopic
 from src.utils.conf_path import CONF_DIR, log_configuration_source
 from src.utils.config_loader import load_config
 from src.utils.constants import SSL_CA_BUNDLE_KEY
-from src.utils.observability import configured_log_level, init_lambda_logging
+from src.utils.logging_levels import configured_log_level
+from src.utils.observability import init_lambda_logging
 from src.utils.utils import dispatch_request
 from src.writers.writer_eventbridge import WriterEventBridge
 from src.writers.writer_kafka import WriterKafka

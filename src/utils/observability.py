@@ -29,7 +29,7 @@ from typing import Any
 
 from aws_lambda_powertools import Logger
 
-from src.utils.logging_levels import TRACE_LEVEL, configured_log_level, resolve_log_level
+from src.utils.logging_levels import resolve_log_level
 
 DEFAULT_SERVICE_NAME = "eventgate"
 

@@ -32,12 +32,6 @@ runs:
         enable-cache: "true"
         cache-dependency-glob: "uv.lock"
 
-    - name: Install PostgreSQL build prerequisites
-      shell: bash
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends build-essential libpq-dev
-
     - name: Synchronize dependencies
       shell: bash
       env:
